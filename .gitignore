@@ -1,0 +1,57 @@
+# Entornos virtuales
+.venv/
+venv/
+
+# Archivos de Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+
+# Cache de mypy
+.mypy_cache/
+
+# Archivos de entorno/locales
+.env
+*.env
+
+# Archivos de configuración del editor
+.vscode/
+.idea/
+
+# Archivos de logs
+*.log
+
+# Docker
+*.pid
+*.seed
+*.bak
+
+# Archivos generados por el sistema operativo
+.DS_Store
+Thumbs.db
+
+# Archivos de dependencias
+pip-log.txt
+pip-delete-this-directory.txt
+
+# Archivos de test o coverage
+htmlcov/
+.tox/
+.nox/
+.coverage
+coverage.xml
+.cache
+.pytest_cache/
+
+# Archivos de compilación
+build/
+dist/
+*.egg-info/
+
+# Requisitos generados
+requirements-*.txt
+
+# Otros temporales
+*.swp
+*.swo
