@@ -6,9 +6,8 @@ from core.sparkplug_b_pb2 import Payload
 from opcua.common.subscription import SubHandler
 import os
 
-
-# Configuración
-OPC_UA_SERVER = os.environ.get("OPC_UA_SERVER", "opc.tcp://192.168.251.202:4840")
+# Configuración mejorada
+OPC_UA_SERVER = os.environ.get("OPC_UA_SERVER", "opc.tcp://localhost:4840/freeopcua/server/")
 BROKER = os.environ.get("BROKER", "localhost")
 PORT = int(os.environ.get("PORT", 1883))
 GROUP_ID = os.environ.get("GROUP_ID", "Production")
@@ -166,20 +165,17 @@ class SparkplugConverter(SubHandler):
                     new_path = f"{current_path}/{node_name}" if current_path else node_name
                     print(f"📌 Explorando nodo: {node_name} (ID: {node_id}) -> {new_path}")
 
-                    # Obtener hijos
-                    children = node.get_children()
+                    # Si parece un dispositivo (ej. "Device_1", "Device_2", etc.)
+                    # Puedes cambiar la lógica si tus nodos tienen otro naming
+                    if node_name.startswith("Device_"):
+                        # Procesar como un dispositivo
+                        self._process_device_node(node_name, node)
+                    else:
+                        # Sino, solo explora sus hijos
+                        children = node.get_children()
+                        for child in children:
+                            browse_recursive(child, new_path)
 
-                    # Clasificar hijos
-                    variables = [child for child in children if child.get_node_class() == ua.NodeClass.Variable]
-                    objects = [child for child in children if child.get_node_class() == ua.NodeClass.Object]
-
-                    # Si tiene variables, trátalo como un "dispositivo"
-                    if variables:
-                        self._process_device_node(node.get_display_name().Text, node)
-
-                    # Explorar los hijos que sean objetos
-                    for child in objects:
-                        browse_recursive(child, new_path)
                 except Exception as e:
                     print(f"🚨 Error en browse_recursive: {str(e)}")
 
