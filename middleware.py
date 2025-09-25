@@ -5,391 +5,778 @@ import paho.mqtt.client as mqtt
 from core.sparkplug_b_pb2 import Payload
 from opcua.common.subscription import SubHandler
 import os
+import threading
+import traceback
+from urllib.parse import urlparse
+from typing import Dict, List, Optional
 
-# Configuración mejorada
-OPC_UA_SERVER = os.environ.get("OPC_UA_SERVER", "opc.tcp://localhost:4840/freeopcua/server/")
-BROKER = os.environ.get("BROKER", "localhost")
-PORT = int(os.environ.get("PORT", 1883))
-GROUP_ID = os.environ.get("GROUP_ID", "Production")
-SCAN_INTERVAL = int(os.environ.get("SCAN_INTERVAL", 10))  # Segundos entre actualizaciones
+# ----------------------------------------
+# Config
+# ----------------------------------------
+DEFAULT_BROKER = os.environ.get("BROKER", "localhost")
+DEFAULT_PORT = int(os.environ.get("PORT", 1883))
+DEFAULT_GROUP_ID = os.environ.get("GROUP_ID", "Production")
 
-# Mapeo manual de tipos de datos OPC UA a Sparkplug B
+EXCLUDE_NAMES = {"Root", "Objects", "Server"}  # no forman parte del device path
+DEVICE_ANCHORS = ["Production"]               # ramas bajo las que SÍ hay “devices”
+
+# Mapeo de tipos OPC UA -> Sparkplug datatype (usa enums, no strings)
 DATA_TYPE_MAP = {
-    "Double": 10,    # DataType.Double
-    "Float": 11,     # DataType.Float
-    "Int32": 7,      # DataType.Int32
-    "Int64": 8,      # DataType.Int64
-    "Boolean": 12,   # DataType.Boolean
-    "String": 13,    # DataType.String
-    "DateTime": 16,  # DataType.DateTime
-    "Byte": 2,       # DataType.Byte
-    "UInt32": 9      # DataType.UInt32
+    ua.VariantType.Double: 10,
+    ua.VariantType.Float: 11,
+    ua.VariantType.Int32: 7,
+    ua.VariantType.Int64: 8,
+    ua.VariantType.Boolean: 12,
+    ua.VariantType.String: 13,
+    ua.VariantType.DateTime: 16,
+    ua.VariantType.Byte: 2,
+    ua.VariantType.UInt32: 9,
 }
 
+def _map_data_type(ua_variant_type) -> int:
+    return DATA_TYPE_MAP.get(ua_variant_type, 0)
+
+def _safe_browse_name(node) -> str:
+    try:
+        return node.get_browse_name().Name
+    except Exception:
+        try:
+            return node.get_display_name().Text
+        except Exception:
+            return str(node.nodeid)
+
+def _node_class_name(node) -> str:
+    try:
+        nclass = node.get_node_class()
+        return ua.NodeClass(nclass).name
+    except Exception:
+        return "Unknown"
+
+def _browse_recursive(client: Client, node, depth: int, max_depth: int) -> Dict:
+    # 🔎 Navegación “read-only” (no depende de estado del worker)
+    item = {
+        "nodeId": node.nodeid.to_string(),
+        "browseName": _safe_browse_name(node),
+        "nodeClass": _node_class_name(node),
+        "children": [],
+    }
+    if depth >= max_depth:
+        return item
+    try:
+        for child in node.get_children():
+            item["children"].append(_browse_recursive(client, child, depth + 1, max_depth))
+    except Exception:
+        pass
+    return item
+
+
+# ----------------------------------------
+# Sparkplug converter (EDGE + DEVICES)
+# ----------------------------------------
 class SparkplugConverter(SubHandler):
-    def __init__(self):
-        # -- MQTT y OPC UA --
+    """
+    - NBIRTH/NDATA para el EDGE (servidor OPC UA).
+    - DBIRTH/DDATA para cada DEVICE (p.ej. Line1, Line2).
+    - Browse sin lecturas; suscripción selectiva.
+    """
+
+    def __init__(self, server_url: str, broker: str, port: int, group_id: str):
+        self.server_url = server_url
+        self.broker = broker
+        self.port = port
+        self.group_id = group_id
+
+        parsed = urlparse(server_url)
+        host = (parsed.hostname or "server").replace(".", "-")
+        self.edge_node = f"OPCUA_{host}_{parsed.port or 4840}"
+
+        # 🔐 Estado de conexión OPC UA y sincronización
+        self._conn_lock = threading.RLock()
+        self._client: Optional[Client] = None    # Cliente OPC UA activo
+        self._sub = None                         # Suscripción OPC UA activa
+        self._connected = False                  # Bandera de sesión establecida
+
+        # 📡 MQTT (se conecta 1 vez y mantiene loop)
         self.mqtt_client = mqtt.Client()
-        self.opcua_client = Client(OPC_UA_SERVER)
-        
-        # Diccionario principal: { 
-        #   "Device_1": {
-        #       "metrics": { node_id: {...}, ... },
-        #       "seq": 0  # Secuencia Sparkplug independiente
-        #   }, 
-        #   "Device_2": {...},
-        #   ...
-        # }
-        self.devices = {}
-
-        self.subscription = None
-        self.subscription_handles = []
-
-        # Conectar al broker MQTT
         self.mqtt_client.on_connect = self._on_mqtt_connect
         self.mqtt_client.on_disconnect = self._on_mqtt_disconnect
-        try:
-            self.mqtt_client.connect(BROKER, PORT)
-            self.mqtt_client.loop_start()  # Iniciar loop en background
-            print(f"Cliente MQTT iniciado - Broker: {BROKER}:{PORT}")
-        except Exception as e:
-            print(f"Error conectando al broker MQTT: {str(e)}")
+        self._mqtt_ready = False
 
-    # ---------------------------------------------------
-    #   Callbacks MQTT
-    # ---------------------------------------------------
+        # Suscripción y manejadores
+        self._handles_by_nodeid: Dict[str, int] = {}
+
+        # Devices lógicos: key = "Line1", "Line2", ...
+        # { device: {"seq": int, "birth_sent": bool, "metrics": {nid:meta}} }
+        self.devices: Dict[str, Dict] = {}
+        self._node_to_device: Dict[str, str] = {}     # nodeId -> device
+
+        # Estado NBIRTH del EDGE
+        self._edge_birth_sent = False
+
+        # 🔁 Control del hilo
+        self._running = False
+        self._thread: Optional[threading.Thread] = None
+
+    # ---------- MQTT ----------
     def _on_mqtt_connect(self, client, userdata, flags, rc):
-        print(f"Conectado al broker MQTT con código: {rc}")
-        if rc != 0:
-            print(f"Error conectando al broker MQTT. Código: {rc}")
+        print(f"[MQTT][{self.server_url}] Conectado al broker (rc={rc})")
 
     def _on_mqtt_disconnect(self, client, userdata, rc):
-        print(f"Desconectado del broker MQTT con código: {rc}")
+        print(f"[MQTT][{self.server_url}] Desconectado del broker (rc={rc})")
 
-    # ---------------------------------------------------
-    #   Descubrimiento y Procesamiento de Nodos
-    # ---------------------------------------------------
-    def _map_data_type(self, ua_type):
-        """Mapea tipos de OPC UA a tipos Sparkplug B"""
-        type_mapping = {
-            ua.VariantType.Double: 10,
-            ua.VariantType.Float: 11,
-            ua.VariantType.Int32: 7,
-            ua.VariantType.Int64: 8,
-            ua.VariantType.Boolean: 12,
-            ua.VariantType.String: 13,
-            ua.VariantType.DateTime: 16,
-            ua.VariantType.Byte: 2,
-            ua.VariantType.UInt32: 9
-        }
-        return type_mapping.get(ua_type, 0)
+    # ---------- Helpers de conexión ----------
 
-    def _process_device_node(self, device_name, device_node):
+    def _new_client(self) -> Client:
         """
-        Procesa un nodo de tipo "Device_X" y registra sus variables en self.devices.
+        🆕 Crea SIEMPRE un cliente OPC UA limpio para cada (re)conexión.
+        Evita reciclar instancias que hayan fallado (bug típico: 'No future object...').
         """
-        # Crear la entrada para este dispositivo si no existe
-        if device_name not in self.devices:
-            self.devices[device_name] = {
-                "metrics": {},
-                "seq": 0  # Secuencia independiente para cada dispositivo
-            }
-            print(f"🔧 Registrado nuevo dispositivo: {device_name}")
+        c = Client(self.server_url, timeout=4000)  # ⏱️ Timeout algo más alto si el server tarda en responder
+        c.application_uri = f"urn:sparkplug:client:{self.edge_node}"
+        return c
 
-        # Obtener los hijos del dispositivo (variables)
-        children = device_node.get_children()
-        for child in children:
+    def _ensure_mqtt_connected(self):
+        """
+        📡 Conecta MQTT una sola vez y arranca el loop. Idempotente.
+        """
+        if self._mqtt_ready:
+            return
+        self.mqtt_client.connect(self.broker, self.port)
+        self.mqtt_client.loop_start()
+        print(f"[{self.server_url}] 📡 MQTT conectado a {self.broker}:{self.port}")
+        self._mqtt_ready = True
+
+    def _safe_connect_and_subscribe(self):
+        """
+        🔌 Hace la conexión a OPC UA y (re)crea la suscripción de forma atómica.
+        - Protegido por lock para impedir handshakes en paralelo.
+        - Re-suscribe todas las variables registradas.
+        - Re-emite DBIRTH tras reconexión.
+        """
+        with self._conn_lock:
+            if self._connected:
+                return  # Ya conectado: no lances otro handshake
+
+            # 1) Cliente nuevo + connect()
+            self._client = self._new_client()
+            self._client.connect()
+            self._connected = True
+            print(f"[{self.server_url}] ✅ Conectado a OPC UA")
+
+            # 2) NBIRTH del nodo (si no se envió) + NDATA estado up
+            if not self._edge_birth_sent:
+                self._publish_edge_nbirth()      # 🧭 EDGE NBIRTH
+                self._edge_birth_sent = True
+            self._publish_node_ndata(opcua_connected=True)  # 🩺 Estado up
+
+            # 3) Suscripción y re-suscripción de variables conocidas
+            self._sub = self._client.create_subscription(500, self)
+            print(f"[{self.server_url}] ➕ Suscripción creada")
+
+            for device_name, dev in self.devices.items():
+                for nodeid, meta in dev.get("metrics", {}).items():
+                    try:
+                        node = self._client.get_node(nodeid)
+                        handle = self._sub.subscribe_data_change(node)
+                        self._handles_by_nodeid[nodeid] = handle
+                        print(f"[{self.server_url}] 📥 Resuscrito a {meta.get('name', nodeid)} en device {device_name}")
+                    except Exception:
+                        traceback.print_exc()
+
+            # 4) DBIRTH tras reconexión (garantiza estado consistente en Sparkplug)
+            self._publish_all_device_births()
+
+    def _safe_cleanup(self):
+        """
+        🧹 Limpia de forma segura los recursos OPC UA y publica NDATA down.
+        """
+        with self._conn_lock:
             try:
-                if child.get_node_class() == ua.NodeClass.Variable:
-                    self._process_variable_node(device_name, child)
-                    self.subscribe_to_node(child)
-                elif child.get_node_class() == ua.NodeClass.Object:
-                    # Si hay más objetos anidados, podrías decidir si seguir explorando
-                    # o tratarlo como "sub-objetos" del mismo dispositivo.
-                    # Ejemplo recursivo:
-                    self._process_device_node(device_name, child)
+                if self._sub:
+                    self._sub.delete()
+            except Exception:
+                pass
+            try:
+                if self._client:
+                    self._client.disconnect()
+            except Exception:
+                pass
+
+            self._sub = None
+            self._client = None
+            self._handles_by_nodeid.clear()
+
+            if self._connected:
+                self._connected = False
+                self._publish_node_ndata(opcua_connected=False)
+
+    # ---------- Lifecycle ----------
+    def start(self):
+        if self._running:
+            return
+
+        def _run():
+            """
+            🧠 Hilo principal del servidor:
+            - Conecta MQTT (una sola vez).
+            - Mantiene la conexión OPC UA con backoff exponencial.
+            - Evita reconexiones paralelas (todas las ops van bajo lock).
+            """
+            self._running = True
+            backoff = 1  # ⏳ 1s → 2s → 4s … máx 30s
+
+            # 1) MQTT una vez (antes de gestionar OPC UA)
+            try:
+                self._ensure_mqtt_connected()
             except Exception as e:
-                print(f"⚠️ Error procesando variable/objeto de {device_name}: {str(e)}")
+                print(f"[{self.server_url}] 🚨 Error conectando MQTT: {e}")
+                traceback.print_exc()
 
-        # Una vez procesado, publicar NBIRTH para este dispositivo
-        self._publish_device_birth(device_name)
-
-    def _process_variable_node(self, device_name, node):
-        """
-        Procesa una variable (nodo) y la registra dentro del dispositivo correspondiente.
-        """
-        try:
-            display_name = node.get_display_name().Text
-            node_id = str(node.nodeid)
-            value = node.get_value()
-            data_type = node.get_data_type_as_variant_type()
-            sparkplug_type = self._map_data_type(data_type)
-
-            if sparkplug_type == 0:
-                print(f"⚠️ Tipo de dato no soportado para el nodo {display_name}")
-                return
-
-            timestamp = datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-
-            self.devices[device_name]["metrics"][node_id] = {
-                "name": display_name,
-                "node_id": node_id,
-                "data_type": sparkplug_type,
-                "timestamp": timestamp,
-                "value": value
-            }
-            print(f"✅ [{device_name}] Métrica procesada: {display_name} = {value}")
-
-        except Exception as e:
-            print(f"🚨 Error procesando variable: {str(e)}")
-
-    def discover_nodes(self):
-        """
-        Descubre automáticamente los nodos de tipo 'Device_X' y sus variables
-        en el servidor OPC UA, y los registra en self.devices.
-        """
-        try:
-            print(f"Iniciando descubrimiento automático de nodos en {OPC_UA_SERVER}")
-            root = self.opcua_client.get_root_node()
-            objects = root.get_child(["0:Objects"])
-
-            def browse_recursive(node, current_path=""):
+            # 2) Bucle de vida
+            while self._running:
                 try:
-                    node_name = node.get_browse_name().Name if node.get_browse_name() else "Desconocido"
-                    node_id = str(node.nodeid)
+                    # 🔐 Conecta y suscribe SOLO si no está conectado
+                    self._safe_connect_and_subscribe()
 
-                    # Evitar el nodo "Server"
-                    if node_name == "Server":
-                        return
+                    # 💤 Idle ligero (los callbacks disparan DDATA)
+                    time.sleep(1)
 
-                    new_path = f"{current_path}/{node_name}" if current_path else node_name
-                    print(f"📌 Explorando nodo: {node_name} (ID: {node_id}) -> {new_path}")
-
-                    # Si parece un dispositivo (ej. "Device_1", "Device_2", etc.)
-                    # Puedes cambiar la lógica si tus nodos tienen otro naming
-                    if node_name.startswith("Device_"):
-                        # Procesar como un dispositivo
-                        self._process_device_node(node_name, node)
-                    else:
-                        # Sino, solo explora sus hijos
-                        children = node.get_children()
-                        for child in children:
-                            browse_recursive(child, new_path)
+                    # ✅ Si ha ido bien, resetea backoff
+                    backoff = 1
 
                 except Exception as e:
-                    print(f"🚨 Error en browse_recursive: {str(e)}")
+                    print(f"[{self.server_url}] ⚠️ Loop error: {e}")
+                    traceback.print_exc()
 
-            # Recorrer recursivamente el nodo Objects
-            browse_recursive(objects)
+                    # 🧹 Limpieza segura + NDATA down
+                    self._safe_cleanup()
 
-            # Al final, imprime un resumen
-            total_devices = len(self.devices)
-            total_metrics = sum(len(d["metrics"]) for d in self.devices.values())
-            print(f"🔍 Descubrimiento completado. Dispositivos: {total_devices}, Métricas totales: {total_metrics}")
+                    # ⏳ Backoff para no martillear el server
+                    time.sleep(backoff)
+                    backoff = min(backoff * 2, 30)
 
-        except Exception as e:
-            print(f"Error en descubrimiento de nodos: {str(e)}")
+            # 3) Salida ordenada
+            self._safe_cleanup()
 
-    # ---------------------------------------------------
-    #   Publicar BIRTH y DATA (por dispositivo)
-    # ---------------------------------------------------
-    def _publish_device_birth(self, device_name):
-        """
-        Publica un NBIRTH para el dispositivo especificado.
-        """
+        self._thread = threading.Thread(target=_run, daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._running = False
+        if self._thread:
+            self._thread.join(timeout=5)
+        # 🧹 Limpia OPC UA y apaga MQTT
+        self._safe_cleanup()
         try:
-            device_data = self.devices[device_name]
-            payload = Payload()
-            payload.timestamp = int(time.time() * 1000)
-            payload.seq = device_data["seq"]
+            if self._mqtt_ready:
+                self.mqtt_client.loop_stop()
+                self.mqtt_client.disconnect()
+        except Exception:
+            pass
+        print(f"[{self.server_url}] 🔌 Desconexión completa.")
 
-            # Añadir todas las métricas del dispositivo
-            for node_id, metric_info in device_data["metrics"].items():
-                metric = payload.metrics.add()
-                metric.name = metric_info["name"]
-                metric.timestamp = int(time.time() * 1000)
-                metric.datatype = metric_info["data_type"]
-
-                # Asignar valor según el tipo
-                val = metric_info["value"]
-                dt = metric_info["data_type"]
-                if dt == 10:     # Double
-                    metric.double_value = float(val)
-                elif dt == 11:  # Float
-                    metric.float_value = float(val)
-                elif dt in [7, 8]:  # Int32/Int64
-                    metric.int_value = int(val)
-                elif dt == 12:  # Boolean
-                    metric.boolean_value = bool(val)
-                elif dt == 13:  # String
-                    metric.string_value = str(val)
-                elif dt == 16:  # DateTime
-                    if isinstance(val, datetime.datetime):
-                        metric.long_value = int(val.timestamp() * 1000)
-                    else:
-                        metric.long_value = int(time.time() * 1000)
-                elif dt == 2:   # Byte
-                    metric.int_value = int(val)
-
-            # Publicar NBIRTH en spBv1.0/<GROUP_ID>/NBIRTH/<device_name>
-            topic = f"spBv1.0/{GROUP_ID}/NBIRTH/{device_name}"
-            self.mqtt_client.publish(topic, payload.SerializeToString())
-            print(f"📡 NBIRTH publicado en {topic}")
-
-        except Exception as e:
-            print(f"Error publicando NBIRTH para {device_name}: {str(e)}")
-
-    def _publish_device_data(self, device_name, changed_node_id=None):
-        """
-        Publica NDATA para un dispositivo concreto. 
-        Si changed_node_id no es None, se publica solo esa métrica; 
-        de lo contrario, se publican todas.
-        """
+    # ---------- Browse (independiente del worker) ----------
+    def browse(self, max_depth: int = 2) -> Dict:
+        tmp = Client(self.server_url)
+        tmp.connect()
         try:
-            device_data = self.devices[device_name]
-            device_data["seq"] = (device_data["seq"] + 1) % 256
+            root = tmp.get_root_node()
+            objects = root.get_child(["0:Objects"])
+            return _browse_recursive(tmp, objects, 0, max_depth)
+        finally:
+            tmp.disconnect()
 
-            payload = Payload()
-            payload.timestamp = int(time.time() * 1000)
-            payload.seq = device_data["seq"]
-
-            # Determinar si publicamos solo una métrica o todas
-            if changed_node_id:
-                metric_infos = {
-                    changed_node_id: device_data["metrics"][changed_node_id]
-                }
-            else:
-                metric_infos = device_data["metrics"]
-
-            for node_id, metric_info in metric_infos.items():
-                metric = payload.metrics.add()
-                metric.name = metric_info["name"]
-                metric.timestamp = int(time.time() * 1000)
-                metric.datatype = metric_info["data_type"]
-
-                val = metric_info["value"]
-                dt = metric_info["data_type"]
-                if dt == 10:     # Double
-                    metric.double_value = float(val)
-                elif dt == 11:  # Float
-                    metric.float_value = float(val)
-                elif dt in [7, 8]:  # Int32/Int64
-                    metric.int_value = int(val)
-                elif dt == 12:  # Boolean
-                    metric.boolean_value = bool(val)
-                elif dt == 13:  # String
-                    metric.string_value = str(val)
-                elif dt == 16:  # DateTime
-                    if isinstance(val, datetime.datetime):
-                        metric.long_value = int(val.timestamp() * 1000)
-                    else:
-                        metric.long_value = int(time.time() * 1000)
-                elif dt == 2:   # Byte
-                    metric.int_value = int(val)
-
-            # Publicar NDATA en spBv1.0/<GROUP_ID>/NDATA/<device_name>
-            topic = f"spBv1.0/{GROUP_ID}/NDATA/{device_name}"
-            self.mqtt_client.publish(topic, payload.SerializeToString())
-            print(f"📡 NDATA publicado en {topic} (device: {device_name})")
-
-        except Exception as e:
-            print(f"Error publicando NDATA para {device_name}: {str(e)}")
-
-    # ---------------------------------------------------
-    #   Callbacks de suscripción OPC UA
-    # ---------------------------------------------------
-    def datachange_notification(self, node, val, data):
+    # ---------- Subscriptions ----------
+    def subscribe_nodes(self, node_ids: List[str]):
         """
-        Callback para notificaciones de cambio de valor en OPC UA.
-        Identifica a qué dispositivo pertenece la variable y publica NDATA.
+        Se asegura de estar conectado y con suscripción creada, añade MonitoredItems
+        y publica DBIRTH por cada device nuevo.
         """
-        try:
-            node_id = str(node.nodeid)
-            device_name = None
+        # Asegura conexión y suscripción
+        self._safe_connect_and_subscribe()
 
-            # Encontrar a qué dispositivo pertenece este node_id
-            for d_name, d_data in self.devices.items():
-                if node_id in d_data["metrics"]:
-                    device_name = d_name
-                    break
+        with self._conn_lock:
+            for nid in node_ids:
+                if nid in self._node_to_device:
+                    continue
+                try:
+                    node = self._client.get_node(nid)
 
-            if not device_name:
-                print(f"⚠️ No se encontró dispositivo para nodeId {node_id}")
+                    # Calcula path lógico del device
+                    path = self._object_path_names(node)          # p.ej. ['Production', 'Line1']
+                    device_name = ".".join(path) or "Device"      # 'Production.Line1'
+                    device_key = device_name
+
+                    if device_key not in self.devices:
+                        self.devices[device_key] = {"seq": 0, "birth_sent": False, "metrics": {}}
+
+                    try:
+                        vtype = node.get_data_type_as_variant_type()
+                    except Exception:
+                        vtype = None
+                    dtype = _map_data_type(vtype)
+                    name = self._safe_name(node)
+
+                    self.devices[device_key]["metrics"][nid] = {
+                        "name": name,
+                        "data_type": dtype,
+                        "value": None,
+                        "timestamp": None,
+                    }
+
+                    handle = self._sub.subscribe_data_change(node)
+                    self._handles_by_nodeid[nid] = handle
+                    self._node_to_device[nid] = device_key
+
+                    print(f"[{self.server_url}] 📥 Suscrito a {name} ({nid}) en device {device_key}")
+                except Exception as e:
+                    print(f"[{self.server_url}] ⚠️ No se pudo suscribir a {nid}: {e}")
+
+            # DBIRTH por cada device nuevo (una sola vez)
+            for dkey, d in self.devices.items():
+                if d["metrics"] and not d["birth_sent"]:
+                    self._publish_device_birth(dkey)
+                    d["birth_sent"] = True
+
+    def unsubscribe_nodes(self, node_ids: List[str]):
+        with self._conn_lock:
+            if not self._sub:
                 return
+            for nid in node_ids:
+                handle = self._handles_by_nodeid.pop(nid, None)
+                if handle is None:
+                    continue
+                try:
+                    self._sub.unsubscribe(handle)
+                except Exception as e:
+                    print(f"[{self.server_url}] ⚠️ No se pudo desuscribir {nid}: {e}")
+                dkey = self._node_to_device.pop(nid, None)
+                if dkey and dkey in self.devices:
+                    self.devices[dkey]["metrics"].pop(nid, None)
+            print(f"[{self.server_url}] 🗑️ Desuscrito de {len(node_ids)} nodos")
 
-            # Actualizar el valor
-            self.devices[device_name]["metrics"][node_id]["value"] = val
-            self.devices[device_name]["metrics"][node_id]["timestamp"] = \
-                datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    # ---------- Sparkplug publish ----------
+    def _publish_edge_nbirth(self):
+        payload = Payload()
+        payload.timestamp = int(time.time() * 1000)
+        payload.seq = 0
+        m1 = payload.metrics.add()
+        m1.name = "server_url"
+        m1.datatype = 13
+        m1.string_value = self.server_url
+        m1.timestamp = int(time.time() * 1000)
+        topic = f"spBv1.0/{self.group_id}/NBIRTH/{self.edge_node}"
+        self.mqtt_client.publish(topic, payload.SerializeToString())
+        print(f"[{self.server_url}] 🧭 EDGE NBIRTH → {topic}")
 
-            display_name = self.devices[device_name]["metrics"][node_id]["name"]
-            print(f"🔄 Cambio detectado: {device_name}.{display_name} = {val}")
+    def _publish_node_ndata(self, opcua_connected: bool):
+        """
+        🩺 NDATA simple del nodo con 'opcua_connected' (True/False).
+        """
+        payload = Payload()
+        payload.timestamp = int(time.time() * 1000)
+        payload.seq = 0
+        m = payload.metrics.add()
+        m.name = "opcua_connected"
+        m.datatype = 12  # Boolean
+        m.boolean_value = bool(opcua_connected)
+        m.timestamp = int(time.time() * 1000)
+        topic = f"spBv1.0/{self.group_id}/NDATA/{self.edge_node}"
+        self.mqtt_client.publish(topic, payload.SerializeToString())
+        print(f"[{self.server_url}] 📡 EDGE NDATA (opcua_connected={opcua_connected}) → {topic}")
 
-            # Publicar NDATA SOLO para este dispositivo
-            self._publish_device_data(device_name, changed_node_id=node_id)
+    def _publish_all_device_births(self):
+        """
+        Re-emite DBIRTH de todos los devices que tengan métricas.
+        (Útil tras reconexión para re-hidratar estado en consumidores Sparkplug.)
+        """
+        for dkey, d in self.devices.items():
+            if d.get("metrics"):
+                self._publish_device_birth(dkey)
+                d["birth_sent"] = True
 
-        except Exception as e:
-            print(f"🚨 Error en datachange_notification: {str(e)}")
+    def _publish_device_birth(self, device_key: str):
+        dev = self.devices.get(device_key)
+        if not dev:
+            return
+        payload = Payload()
+        payload.timestamp = int(time.time() * 1000)
+        payload.seq = dev["seq"]
+        for nid, met in dev["metrics"].items():
+            if met.get("value") is None:
+                continue
+            m = payload.metrics.add()
+            m.name = met["name"]
+            m.timestamp = int(time.time() * 1000)
+            m.datatype = met["data_type"]
+            self._set_metric_value(m, met["data_type"], met["value"])
+        topic = f"spBv1.0/{self.group_id}/DBIRTH/{self.edge_node}/{device_key}"
+        self.mqtt_client.publish(topic, payload.SerializeToString())
+        print(f"[{self.server_url}] 📡 DBIRTH → {topic}")
 
-    def event_notification(self, event):
-        print("Evento recibido:", event)
+    def _publish_data(self, device_key: str, changed_node_id: Optional[str] = None):
+        dev = self.devices.get(device_key)
+        if not dev:
+            return
+        dev["seq"] = (dev["seq"] + 1) % 256
+        payload = Payload()
+        payload.timestamp = int(time.time() * 1000)
+        payload.seq = dev["seq"]
+        pairs = ({changed_node_id: dev["metrics"].get(changed_node_id)}
+                 if changed_node_id else dev["metrics"])
+        for nid, met in pairs.items():
+            if not met or met.get("value") is None:
+                continue
+            m = payload.metrics.add()
+            m.name = met["name"]
+            m.timestamp = int(time.time() * 1000)
+            m.datatype = met["data_type"]
+            self._set_metric_value(m, met["data_type"], met["value"])
+        topic = f"spBv1.0/{self.group_id}/DDATA/{self.edge_node}/{device_key}"
+        self.mqtt_client.publish(topic, payload.SerializeToString())
+        print(f"[{self.server_url}] 📡 DDATA → {topic}")
 
-    def status_change_notification(self, status):
-        print("Cambio de estado:", status)
-
-    # ---------------------------------------------------
-    #   Suscripciones
-    # ---------------------------------------------------
-    def subscribe_to_node(self, node):
-        """Suscribe a los cambios de un nodo específico"""
+    def _publish_edge_ndata(self, nid: str, node, val):
+        # ⚙️ NDATA con una métrica arbitraria del EDGE (si decides publicar cosas del nodo)
+        payload = Payload()
+        payload.timestamp = int(time.time() * 1000)
+        payload.seq = 0
+        m = payload.metrics.add()
+        m.name = self._safe_name(node)
         try:
-            print(f"Intentando suscribirse al nodo: {node}")
-            if self.subscription is None:
-                print("Creando nueva suscripción...")
-                self.subscription = self.opcua_client.create_subscription(
-                    period=500,
-                    handler=self
-                )
-                print("Suscripción creada exitosamente")
-            
-            print(f"Suscribiendo a cambios de datos en: {node.get_display_name().Text}")
-            handle = self.subscription.subscribe_data_change(node)
-            self.subscription_handles.append(handle)
-            print(f"Suscrito exitosamente a {node.get_display_name().Text}")
+            vtype = node.get_data_type_as_variant_type()
+        except Exception:
+            vtype = None
+        dt = _map_data_type(vtype)
+        m.datatype = dt
+        self._set_metric_value(m, dt, val)
+        m.timestamp = int(time.time() * 1000)
+        topic = f"spBv1.0/{self.group_id}/NDATA/{self.edge_node}"
+        self.mqtt_client.publish(topic, payload.SerializeToString())
+        print(f"[{self.server_url}] 📡 EDGE NDATA → {topic} ({m.name})")
 
+    @staticmethod
+    def _set_metric_value(m, dt: int, val):
+        if dt == 10:
+            m.double_value = float(val)
+        elif dt == 11:
+            m.float_value = float(val)
+        elif dt in (7, 8, 2, 9, 16):
+            if dt == 16 and isinstance(val, datetime.datetime):
+                m.long_value = int(val.timestamp() * 1000)
+            else:
+                m.int_value = int(val)
+        elif dt == 12:
+            m.boolean_value = bool(val)
+        elif dt == 13:
+            m.string_value = str(val)
+
+    # ---------- OPC UA callbacks ----------
+    def datachange_notification(self, node, val, data):
+        try:
+            nid = node.nodeid.to_string()
+            dkey = self._node_to_device.get(nid)
+            if not dkey:
+                return
+            if dkey == "__EDGE__":
+                # Publica NDATA del EDGE (si decides enganchar métricas del nodo)
+                self._publish_edge_ndata(nid, node, val)
+                return
+            met = self.devices[dkey]["metrics"].get(nid)
+            if not met:
+                return
+            met["value"] = val
+            met["timestamp"] = datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+            print(f"[{self.server_url}] 🔄 Change ({dkey}): {met['name']} = {val}")
+            self._publish_data(dkey, changed_node_id=nid)
         except Exception as e:
-            print(f"Error al suscribirse al nodo: {str(e)}")
-            import traceback
+            print(f"[{self.server_url}] 🚨 Error en datachange_notification: {e}")
             traceback.print_exc()
 
-    # ---------------------------------------------------
-    #   Ejecución Principal
-    # ---------------------------------------------------
-    def run(self):
+    def event_notification(self, event):
+        print(f"[{self.server_url}] Evento recibido: {event}")
+
+    def status_change_notification(self, status):
+        print(f"[{self.server_url}] Cambio de estado: {status}")
+
+    # ---------- Write API ----------
+
+    def _variant_type_from_string(self, dtype: Optional[str]):
+        """
+        Convierte un nombre de tipo similar a OPC UA ('Int32', 'Float', 'Boolean', 'String', 'Double', 'UInt16', 'DateTime'...)
+        a ua.VariantType. Si no se reconoce devuelve None.
+        """
+        if not dtype:
+            return None
+        map_ = {
+            "Boolean": ua.VariantType.Boolean,
+            "SByte": ua.VariantType.SByte,
+            "Byte": ua.VariantType.Byte,
+            "Int16": ua.VariantType.Int16,
+            "UInt16": ua.VariantType.UInt16,
+            "Int32": ua.VariantType.Int32,
+            "UInt32": ua.VariantType.UInt32,
+            "Int64": ua.VariantType.Int64,
+            "UInt64": ua.VariantType.UInt64,
+            "Float": ua.VariantType.Float,
+            "Double": ua.VariantType.Double,
+            "String": ua.VariantType.String,
+            "DateTime": ua.VariantType.DateTime,
+        }
+        return map_.get(dtype)
+
+    def _coerce_to_variant(self, value, vtype: Optional[ua.VariantType]):
+        """
+        Crea un ua.Variant consistente con vtype. Si vtype es None, deja que python-opcua infiera.
+        Maneja DateTime (ISO 8601) y arrays (listas/tuplas).
+        """
+        if vtype is None:
+            return ua.Variant(value)
+
+        if isinstance(value, (list, tuple)):
+            return ua.Variant(list(value), vtype)
+
+        if vtype == ua.VariantType.Boolean:
+            return ua.Variant(bool(value), vtype)
+
+        if vtype in (ua.VariantType.SByte, ua.VariantType.Int16, ua.VariantType.Int32, ua.VariantType.Int64):
+            return ua.Variant(int(value), vtype)
+
+        if vtype in (ua.VariantType.Byte, ua.VariantType.UInt16, ua.VariantType.UInt32, ua.VariantType.UInt64):
+            iv = int(value)
+            if iv < 0:
+                raise ValueError("Valor negativo para tipo sin signo")
+            return ua.Variant(iv, vtype)
+
+        if vtype in (ua.VariantType.Float, ua.VariantType.Double):
+            return ua.Variant(float(value), vtype)
+
+        if vtype == ua.VariantType.String:
+            return ua.Variant(str(value), vtype)
+
+        if vtype == ua.VariantType.DateTime:
+            import datetime as dt
+            if isinstance(value, dt.datetime):
+                return ua.Variant(value, vtype)
+            return ua.Variant(dt.datetime.fromisoformat(str(value)), vtype)
+
+        return ua.Variant(value, vtype)
+
+    def write_value(self, node_id: str, value, dtype: Optional[str] = None) -> bool:
+        """
+        Escribe 'value' en el nodo 'node_id'.
+        - dtype opcional (string) para forzar el tipo: 'Int32','Float','Boolean','String','Double','UInt16','DateTime',...
+        - Si dtype es None, intenta leer el tipo del nodo y castea automáticamente.
+        """
+        # Asegura conexión viva
+        self._safe_connect_and_subscribe()
+
+        with self._conn_lock:
+            node = self._client.get_node(node_id)
+
+            # Determinar tipo destino
+            forced_vtype = self._variant_type_from_string(dtype)
+            if forced_vtype is None:
+                try:
+                    detected = node.get_data_type_as_variant_type()
+                except Exception:
+                    detected = None
+                vtype = detected
+            else:
+                vtype = forced_vtype
+
+            variant = self._coerce_to_variant(value, vtype)
+
+            # Escribir
+            node.set_value(variant)
+
+            # Actualiza cache local (opcional: DDATA inmediato)
+            try:
+                nid = node.nodeid.to_string()
+                for dkey, d in self.devices.items():
+                    met = d["metrics"].get(nid)
+                    if met:
+                        met["value"] = value
+                        met["timestamp"] = datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+                        # self._publish_data(dkey, changed_node_id=nid)  # si quieres publicar al escribir
+                        break
+            except Exception:
+                pass
+
+        return True
+
+    def write_by_browsepath(self, starting_node_id: str, path: List[str], value, dtype: Optional[str] = None) -> bool:
+        """
+        Resuelve un browse path desde 'starting_node_id' (p.ej. 'ns=0;i=85' => Objects) y escribe.
+        path: ['Production', 'Line1', 'Setpoint']
+        """
+        # Asegura conexión viva
+        self._safe_connect_and_subscribe()
+
+        with self._conn_lock:
+            node = self._client.get_node(starting_node_id)
+            for seg in path:
+                children = node.get_children()
+                match = None
+                for ch in children:
+                    try:
+                        disp = ch.get_display_name().Text
+                    except Exception:
+                        disp = ""
+                    if disp == seg:
+                        match = ch
+                        break
+                if match is None:
+                    raise ValueError(f"No se encuentra el segmento '{seg}' bajo '{node.nodeid}'")
+                node = match
+            return self.write_value(node.nodeid.to_string(), value, dtype)
+
+    def write_batch(self, writes: List[dict]) -> int:
+        """
+        Escribe en lote.
+        writes = [
+          {"node_id": "ns=2;s=A", "value": 1, "dtype": "Int32"},
+          {"node_id": "ns=2;s=B", "value": True, "dtype": "Boolean"}
+        ]
+        Devuelve el número de escrituras realizadas.
+        """
+        count = 0
+        for w in writes:
+            self.write_value(w["node_id"], w["value"], w.get("dtype"))
+            count += 1
+        return count
+
+    # ---------- Helpers de path / nombres ----------
+    def _slug(self, s: str) -> str:
+        return "".join(c if c.isalnum() or c in "-._" else "_" for c in (s or ""))
+
+    def _safe_name(self, node) -> str:
         try:
-            self.opcua_client.connect()
-            print(f"Conectado a servidor OPC UA: {OPC_UA_SERVER}")
+            return node.get_browse_name().Name
+        except Exception:
+            try:
+                return node.get_display_name().Text
+            except Exception:
+                return node.nodeid.to_string()
 
-            # Descubrir todos los nodos (dispositivos y variables)
-            self.discover_nodes()
-
-            # Bucle principal
+    def _object_path_names(self, node) -> list[str]:
+        """
+        Construye el camino de objetos (sin 'Objects'/'Server'), usando self._client.
+        """
+        names = []
+        try:
+            current = node
             while True:
-                time.sleep(1)
+                refs = (current.get_references(ua.ObjectIds.HasComponent, ua.BrowseDirection.Inverse)
+                        or current.get_references(ua.ObjectIds.Organizes, ua.BrowseDirection.Inverse)
+                        or current.get_references(ua.ObjectIds.HasProperty, ua.BrowseDirection.Inverse))
+                if not refs:
+                    break
+                parent = self._client.get_node(refs[0].NodeId)
+                if parent.get_node_class() == ua.NodeClass.Object:
+                    name = self._safe_name(parent)
+                    if name not in EXCLUDE_NAMES:
+                        names.append(self._slug(name))
+                current = parent
+        except Exception:
+            pass
+        names.reverse()  # raíz → hijo
+        return names
 
-        except Exception as e:
-            print(f"Error crítico: {str(e)}")
+    def _device_path_from(self, node) -> tuple[str | None, bool]:
+        """
+        Devuelve (device_path_str, is_edge_metric).
+        is_edge_metric=True si el nodo no cuelga de ningún 'anchor' y por tanto debe ir como métrica del EDGE.
+        """
+        path = self._object_path_names(node)             # p.ej. ['Production', 'Line1', 'Sensors']
+        if path and path[0].lower() == (self.group_id or "").lower():
+            path = path[1:]
+        anchor_idx = None
+        for i, seg in enumerate(path):
+            if seg in (self._slug(a) for a in DEVICE_ANCHORS):
+                anchor_idx = i
+                break
+        if anchor_idx is None:
+            return (None, True)
+        device_parts = path[anchor_idx:]
+        device = ".".join(device_parts) or "Device"
+        return (device, False)
+
+
+# ----------------------------------------
+# ServerManager
+# ----------------------------------------
+class ServerManager:
+    def __init__(self, broker: str = DEFAULT_BROKER, port: int = DEFAULT_PORT, group_id: str = DEFAULT_GROUP_ID):
+        self.broker = broker
+        self.port = port
+        self.group_id = group_id
+        self._converters: Dict[str, SparkplugConverter] = {}
+
+    def add_server(self, server_url: str) -> bool:
+        if server_url in self._converters:
+            print(f"[Manager] El servidor {server_url} ya estaba registrado.")
+            return False
+        conv = SparkplugConverter(server_url, self.broker, self.port, self.group_id)
+        conv.start()
+        self._converters[server_url] = conv
+        print(f"[Manager] Servidor añadido: {server_url}")
+        return True
+
+    def remove_server(self, server_url: str) -> bool:
+        conv = self._converters.pop(server_url, None)
+        if not conv:
+            print(f"[Manager] No se encontró servidor {server_url} para eliminar.")
+            return False
+        conv.stop()
+        print(f"[Manager] Servidor eliminado: {server_url}")
+        return True
+
+    def list_servers(self) -> List[str]:
+        return list(self._converters.keys())
+
+    def browse(self, server_url: str, max_depth: int = 2) -> Dict:
+        # Usa cliente temporal (no interfiere con el worker)
+        tmp = Client(server_url)
+        tmp.connect()
+        try:
+            root = tmp.get_root_node()
+            objects = root.get_child(["0:Objects"])
+            return _browse_recursive(tmp, objects, 0, max_depth)
         finally:
-            if self.subscription:
-                self.subscription.delete()
-            self.opcua_client.disconnect()
-            self.mqtt_client.loop_stop()
-            self.mqtt_client.disconnect()
-            print("Desconexión limpia completada")
+            tmp.disconnect()
 
-# ---------------------------------------------------
-#   Arranque
-# ---------------------------------------------------
-if __name__ == "__main__":
-    converter = SparkplugConverter()
-    converter.run()
+    def subscribe_nodes(self, server_url: str, node_ids: List[str]):
+        conv = self._converters.get(server_url)
+        if conv is None:
+            self.add_server(server_url)
+            conv = self._converters[server_url]
+        conv.subscribe_nodes(node_ids)
+
+    def unsubscribe_nodes(self, server_url: str, node_ids: List[str]):
+        conv = self._converters.get(server_url)
+        if conv is None:
+            print(f"[Manager] No hay conversor para {server_url}")
+            return
+        conv.unsubscribe_nodes(node_ids)
+
+    def write_value(self, server_url: str, node_id: str, value, dtype: Optional[str] = None) -> bool:
+        conv = self._converters.get(server_url)
+        if conv is None:
+            self.add_server(server_url)
+            conv = self._converters[server_url]
+        return conv.write_value(node_id, value, dtype)
+
+    def write_by_browsepath(self, server_url: str, starting_node_id: str, path: List[str], value, dtype: Optional[str] = None) -> bool:
+        conv = self._converters.get(server_url)
+        if conv is None:
+            self.add_server(server_url)
+            conv = self._converters[server_url]
+        return conv.write_by_browsepath(starting_node_id, path, value, dtype)
+
+    def write_batch(self, server_url: str, writes: List[dict]) -> int:
+        conv = self._converters.get(server_url)
+        if conv is None:
+            self.add_server(server_url)
+            conv = self._converters[server_url]
+        return conv.write_batch(writes)

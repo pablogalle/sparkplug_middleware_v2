@@ -1,5 +1,4 @@
 version: '3.8'
-
 services:
   sparkplug_converter:
     build: .
@@ -9,4 +8,3 @@ services:
       PORT: 1883
       GROUP_ID: "Production"
       SCAN_INTERVAL: 10
-    #restart: always

@@ -1,0 +1,475 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>OPC UA → Sparkplug | Explorer & Subscriptions</title>
+  <style>
+    :root {
+      --bg: #0b0f14; --card: #121821; --muted: #8892a6; --text: #e8eefb; --accent: #7dd3fc; --ok: #34d399; --warn:#f59e0b; --err:#f87171;
+    }
+    html, body { height:100%; }
+    body { margin:0; font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Ubuntu, Cantarell, Noto Sans, Helvetica, Arial, "Apple Color Emoji", "Segoe UI Emoji"; background: var(--bg); color: var(--text); }
+    .wrap { max-width: 1200px; margin: 24px auto; padding: 0 16px; }
+    h1 { font-size: 22px; font-weight: 700; letter-spacing: .2px; }
+    .grid { display: grid; grid-template-columns: 1.2fr .8fr; gap: 16px; }
+    .card { background: var(--card); border: 1px solid #1b2430; border-radius: 14px; padding: 16px; box-shadow: 0 6px 20px rgba(0,0,0,.2); }
+    .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+    label { color: var(--muted); font-size: 13px; }
+    input, select { background: #0f1520; color: var(--text); border: 1px solid #1f2937; padding: 8px 10px; border-radius: 10px; outline: none; }
+    button { background: #1f2b3a; color: var(--text); border: 1px solid #2c3747; padding: 8px 12px; border-radius: 12px; cursor: pointer; transition: transform .05s ease, background .2s ease; }
+    button:hover { background: #243245; }
+    button.primary { background: #113b5a; border-color: #164966; }
+    button.primary:hover { background: #0f4669; }
+    .pill { display:inline-flex; align-items:center; gap:6px; font-size:12px; padding: 4px 8px; border-radius: 999px; border:1px solid #223049; background:#0f1520; color: var(--muted); }
+    .tree { font-size: 14px; line-height: 1.3; }
+    details { border-left: 2px solid #23314a; margin-left: 8px; padding-left: 8px; }
+    summary { cursor: pointer; list-style: none; }
+    summary::-webkit-details-marker { display:none; }
+    .node { display:flex; align-items:center; gap: 8px; padding: 4px 0; }
+    .node .badge { font-size: 11px; padding: 2px 6px; border-radius: 8px; border:1px solid #2a364a; color: var(--muted); }
+    .node.var .badge { border-color:#2a4a36; color:#8fe3b6; }
+    .muted { color: var(--muted); }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace; }
+    .hr { height:1px; background:#1b2430; margin: 12px 0; border:0; }
+    .toast { position: fixed; right: 16px; bottom: 16px; background: #0f1520; border:1px solid #203049; color: var(--text); padding: 10px 12px; border-radius: 12px; opacity:0; transform: translateY(10px); transition: all .2s ease; box-shadow: 0 10px 24px rgba(0,0,0,.25); }
+    .toast.show { opacity:1; transform: translateY(0); }
+    .kpis { display:flex; gap:10px; flex-wrap:wrap; }
+    .kpi { background:#0f1520; border:1px solid #203049; padding:10px 12px; border-radius:12px; }
+    .scroll { max-height: 480px; overflow:auto; padding-right: 6px; }
+    .tbl { width:100%; border-collapse: collapse; font-size: 13px; }
+    .tbl th, .tbl td { text-align:left; padding:6px 8px; border-bottom: 1px solid #1b2430; }
+    .tbl th { color: var(--muted); font-weight:600; }
+    .small { font-size:12px; }
+    .muterow { color: var(--muted); font-size: 12px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>OPC UA → Sparkplug · Explorer & Subscriptions</h1>
+
+    <div class="grid">
+      <!-- Left: Explorer, selection & write -->
+      <div class="card">
+        <div class="row" style="justify-content: space-between; gap: 12px">
+          <div class="row" style="flex:1 1 auto; min-width: 320px;">
+            <label for="opcUrl">URL OPC UA</label>
+            <input id="opcUrl" type="text" placeholder="opc.tcp://IP:4840" style="width: 340px" />
+            <label for="maxDepth">Profundidad</label>
+            <select id="maxDepth">
+              <option value="1">1</option>
+              <option value="2" selected>2</option>
+              <option value="3">3</option>
+              <option value="4">4</option>
+            </select>
+            <button class="primary" id="btnBrowse">Explorar</button>
+          </div>
+          <div class="row">
+            <span class="pill"><span>Seleccionados:</span> <strong id="selCount">0</strong></span>
+            <button id="btnSubscribe">Suscribir seleccionados</button>
+            <button id="btnUnsubscribe">Desuscribir</button>
+          </div>
+        </div>
+        <div class="hr"></div>
+        <div id="browseInfo" class="small muted"></div>
+        <div id="tree" class="tree scroll" aria-live="polite"></div>
+
+        <!-- NUEVO: sección de escritura -->
+        <div class="hr"></div>
+        <h3 style="margin:6px 0 10px 0">Modificar variable</h3>
+        <div class="row" style="align-items:flex-end">
+          <div class="row" style="flex:1 1 260px; min-width:260px">
+            <label for="writeNode">Variable (NodeId)</label>
+            <select id="writeNode" style="min-width:260px"></select>
+            <button id="btnUseSelection" title="Usar primera variable seleccionada en el árbol">Usar selección</button>
+          </div>
+          <div class="row" style="flex:1 1 180px; min-width:180px">
+            <label for="writeType">Tipo</label>
+            <select id="writeType">
+              <option value="String">String</option>
+              <option value="Boolean">Boolean</option>
+              <option value="Int32">Int32</option>
+              <option value="Float">Float</option>
+              <option value="Double">Double</option>
+            </select>
+          </div>
+          <div class="row" style="flex:1 1 220px; min-width:220px">
+            <label for="writeValue">Valor</label>
+            <input id="writeValue" type="text" placeholder="Nuevo valor" style="min-width:200px" />
+          </div>
+          <div class="row">
+            <button class="primary" id="btnWrite">Escribir valor</button>
+          </div>
+        </div>
+        <div class="small muted" id="writeHint">Consejo: tras explorar, este selector se llena con las Variables encontradas. También puedes pulsar “Usar selección”.</div>
+      </div>
+
+      <!-- Right: Servers & live data -->
+      <div class="card">
+        <div class="row" style="justify-content: space-between; align-items: baseline">
+          <h3 style="margin:0">Servidores activos</h3>
+          <button id="btnRefreshServers">Refrescar</button>
+        </div>
+        <div class="hr"></div>
+        <div id="servers" class="scroll small"></div>
+        <div class="hr"></div>
+        <h3 style="margin:0 0 8px 0">Datos en tiempo real</h3>
+        <table class="tbl small" id="liveTable">
+          <thead>
+            <tr><th>Tópico</th><th>Métrica</th><th>Valor</th></tr>
+          </thead>
+          <tbody id="liveBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast"></div>
+
+  <!-- Cliente Socket.IO (CDN robusto) -->
+  <script src="https://cdn.socket.io/4.7.5/socket.io.min.js" crossorigin="anonymous"></script>
+  <script>
+    const qs = (s, el=document) => el.querySelector(s);
+    const qsa = (s, el=document) => Array.from(el.querySelectorAll(s));
+
+    const elUrl = qs('#opcUrl');
+    const elDepth = qs('#maxDepth');
+    const elBrowse = qs('#btnBrowse');
+    const elTree = qs('#tree');
+    const elSelCount = qs('#selCount');
+    const elInfo = qs('#browseInfo');
+    const elSubscribe = qs('#btnSubscribe');
+    const elUnsubscribe = qs('#btnUnsubscribe');
+    const elServers = qs('#servers');
+    const elRefSrv = qs('#btnRefreshServers');
+    const liveBody = qs('#liveBody');
+
+    // NUEVO: elementos de escritura
+    const elWriteNode = qs('#writeNode');
+    const elWriteType = qs('#writeType');
+    const elWriteValue = qs('#writeValue');
+    const elBtnWrite = qs('#btnWrite');
+    const elBtnUseSel = qs('#btnUseSelection');
+
+    // === Selección de servidores (filtrado) ===
+    const selectedEdges = new Set(); // conjunto de edge_nodes seleccionados (OPCUA_..._PORT)
+
+    function urlToEdge(url){
+      try {
+        const s = url.replace(/^opc\.tcp:\/\//i,'');
+        const [host, port='4840'] = s.split(':');
+        const hostDash = host.replaceAll('.', '-');
+        return `OPCUA_${hostDash}_${port}`;
+      } catch { return null; }
+    }
+
+    function edgeFromTopic(topic){
+      const parts = String(topic).split('/');
+      return parts[3] || '';
+    }
+
+    function toast(msg, type='info'){
+      const el = qs('#toast');
+      el.textContent = msg;
+      el.style.borderColor = type==='ok' ? '#1f3d32' : type==='err' ? '#4a2323' : '#203049';
+      el.classList.add('show');
+      setTimeout(()=> el.classList.remove('show'), 2200);
+    }
+
+    function updateSelectedCount(){
+      const n = qsa('.node-checkbox:checked', elTree).length;
+      elSelCount.textContent = n;
+    }
+
+    // === Almacén de variables del último browse para el selector de escritura ===
+    let lastBrowseVars = []; // { name, nodeId }
+
+    function pushBrowseVarsFromTreeNode(node){
+      if(node.nodeClass === 'Variable'){
+        lastBrowseVars.push({ name: node.browseName, nodeId: node.nodeId });
+      }
+      (node.children || []).forEach(pushBrowseVarsFromTreeNode);
+    }
+
+    function refreshWriteNodeOptions(){
+      const current = elWriteNode.value;
+      elWriteNode.innerHTML = '';
+      if(!lastBrowseVars.length){
+        const opt = document.createElement('option');
+        opt.value = '';
+        opt.textContent = '— (sin variables) —';
+        elWriteNode.appendChild(opt);
+        return;
+      }
+      lastBrowseVars.forEach(v=>{
+        const opt = document.createElement('option');
+        opt.value = v.nodeId;
+        opt.textContent = `${v.name}  ·  ${v.nodeId}`;
+        elWriteNode.appendChild(opt);
+      });
+      // Intenta conservar selección
+      const found = qsa('option', elWriteNode).find(o => o.value === current);
+      if(found) elWriteNode.value = current;
+    }
+
+    function renderNode(node){
+      const isVar = node.nodeClass === 'Variable';
+      const hasChildren = (node.children && node.children.length);
+      const container = document.createElement(hasChildren ? 'details' : 'div');
+      if(hasChildren) {
+        const sum = document.createElement('summary');
+        sum.innerHTML = `<div class="node ${isVar? 'var':''}">
+          ${isVar ? `<input type="checkbox" class="node-checkbox" data-nodeid="${node.nodeId}">` : ''}
+          <span class="badge">${node.nodeClass}</span>
+          <span class="mono">${node.browseName}</span>
+          <span class="muted mono">${node.nodeId}</span>
+        </div>`;
+        container.appendChild(sum);
+        node.children.forEach(ch => container.appendChild(renderNode(ch)));
+      } else {
+        container.className = 'node ' + (isVar? 'var':'');
+        container.innerHTML = `
+          ${isVar ? `<input type="checkbox" class="node-checkbox" data-nodeid="${node.nodeId}">` : ''}
+          <span class="badge">${node.nodeClass}</span>
+          <span class="mono">${node.browseName}</span>
+          <span class="muted mono">${node.nodeId}</span>
+        `;
+      }
+      return container;
+    }
+
+    function renderTree(tree){
+      elTree.innerHTML = '';
+      const rootTitle = document.createElement('div');
+      rootTitle.className = 'muted';
+      rootTitle.textContent = 'Resultados (desde Objects)';
+      elTree.appendChild(rootTitle);
+      elTree.appendChild(renderNode(tree));
+
+      // reconstruir lista de variables para el selector de escritura
+      lastBrowseVars = [];
+      pushBrowseVarsFromTreeNode(tree);
+      refreshWriteNodeOptions();
+
+      elTree.addEventListener('change', (ev)=>{
+        if(ev.target.classList.contains('node-checkbox')) updateSelectedCount();
+      });
+      updateSelectedCount();
+    }
+
+    // API helpers
+    async function apiBrowse(url, maxDepth){
+      const res = await fetch('/api/browse', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url, maxDepth: Number(maxDepth) })
+      });
+      return res.json();
+    }
+    async function apiSubscribe(url, nodeIds){
+      const res = await fetch('/api/subscribe', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url, nodeIds })
+      });
+      return res.json();
+    }
+    async function apiUnsubscribe(url, nodeIds){
+      const res = await fetch('/api/unsubscribe', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url, nodeIds })
+      });
+      return res.json();
+    }
+    async function apiServers(){
+      const res = await fetch('/api/servers');
+      return res.json();
+    }
+    // NUEVO: escribir
+    async function apiWrite(url, nodeId, value, dataType){
+      const res = await fetch('/api/write', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url, nodeId, value, dataType })
+      });
+      return res.json();
+    }
+
+    // Render de servidores con checkbox (selección por edge_node)
+    function renderServers(list){
+      const servers = list.servers || [];
+      elServers.innerHTML = '';
+      selectedEdges.clear();
+
+      if(!servers.length){
+        elServers.innerHTML = '<span class="muted">No hay servidores en ejecución.</span>';
+        filterRowsBySelection();
+        return;
+      }
+
+      const cont = document.createElement('div');
+      cont.style.display = 'grid';
+      cont.style.gap = '6px';
+
+      servers.forEach(url => {
+        const edge = urlToEdge(url);
+        const id = `srv-${btoa(edge).replace(/=+$/,'')}`;
+        const row = document.createElement('label');
+        row.className = 'row';
+        row.style.alignItems = 'center';
+        row.innerHTML = `
+          <input type="checkbox" id="${id}" class="server-checkbox" data-edge="${edge}" checked />
+          <span class="mono">${url}</span>
+          <span class="pill">${edge}</span>
+        `;
+        cont.appendChild(row);
+      });
+
+      elServers.appendChild(cont);
+
+      // Inicial: todos seleccionados
+      qsa('.server-checkbox', elServers).forEach(cb => {
+        if (cb.checked) selectedEdges.add(cb.dataset.edge);
+      });
+
+      filterRowsBySelection();
+    }
+
+    // Cambiar selección de servidores → ocultar/mostrar filas
+    elServers.addEventListener('change', (ev)=>{
+      if(!ev.target.classList.contains('server-checkbox')) return;
+      const edge = ev.target.dataset.edge;
+      if(ev.target.checked) selectedEdges.add(edge); else selectedEdges.delete(edge);
+      filterRowsBySelection();
+    });
+
+    function filterRowsBySelection(){
+      qsa('#liveBody tr').forEach(tr => {
+        const edge = tr.dataset.edge || '';
+        tr.style.display = selectedEdges.has(edge) ? '' : 'none';
+      });
+    }
+
+    // Eventos UI izquierda
+    elBrowse.addEventListener('click', async ()=>{
+      const url = elUrl.value.trim();
+      const depth = elDepth.value;
+      if(!url){ toast('Introduce una URL OPC UA', 'err'); return; }
+      elInfo.textContent = 'Explorando…';
+      try {
+        const data = await apiBrowse(url, depth);
+        if(data.error){ toast(data.error, 'err'); elInfo.textContent=''; return; }
+        renderTree(data.tree);
+        elInfo.textContent = `URL: ${data.url} · profundidad: ${depth}`;
+        toast('Exploración completada', 'ok');
+      } catch(e){
+        console.error(e); toast('Error al explorar', 'err'); elInfo.textContent='';
+      }
+    });
+
+    elSubscribe.addEventListener('click', async ()=>{
+      const url = elUrl.value.trim();
+      if(!url){ toast('Introduce una URL OPC UA', 'err'); return; }
+      const ids = qsa('.node-checkbox:checked', elTree).map(x => x.dataset.nodeid);
+      if(!ids.length){ toast('Selecciona al menos un nodo Variable', 'err'); return; }
+      try {
+        const r = await apiSubscribe(url, ids);
+        if(r.error){ toast(r.error, 'err'); return; }
+        toast(`Suscrito a ${ids.length} nodos`, 'ok');
+        // refrescar lista y filtro
+        const s = await apiServers();
+        renderServers(s);
+      } catch(e){ console.error(e); toast('Error al suscribir', 'err'); }
+    });
+
+    elUnsubscribe.addEventListener('click', async ()=>{
+      const url = elUrl.value.trim();
+      if(!url){ toast('Introduce una URL OPC UA', 'err'); return; }
+      const ids = qsa('.node-checkbox:checked', elTree).map(x => x.dataset.nodeid);
+      if(!ids.length){ toast('Selecciona nodos a desuscribir', 'err'); return; }
+      try {
+        const r = await apiUnsubscribe(url, ids);
+        if(r.error){ toast(r.error, 'err'); return; }
+        toast(`Desuscrito de ${ids.length} nodos`, 'ok');
+      } catch(e){ console.error(e); toast('Error al desuscribir', 'err'); }
+    });
+
+    // NUEVO: botones de escritura
+    elBtnUseSel.addEventListener('click', ()=>{
+      const first = qsa('.node-checkbox:checked', elTree)[0];
+      if(!first){ toast('Marca una Variable en el árbol para usar su NodeId', 'err'); return; }
+      const nodeId = first.dataset.nodeid;
+      // intenta seleccionar en el combo; si no existe, lo añade puntualmente
+      let opt = qsa('option', elWriteNode).find(o => o.value === nodeId);
+      if(!opt){
+        opt = document.createElement('option');
+        opt.value = nodeId;
+        opt.textContent = `${nodeId}`;
+        elWriteNode.appendChild(opt);
+      }
+      elWriteNode.value = nodeId;
+      toast('NodeId cargado desde la selección', 'ok');
+    });
+
+    elBtnWrite.addEventListener('click', async ()=>{
+      const url = elUrl.value.trim();
+      const nodeId = elWriteNode.value.trim();
+      const valueRaw = elWriteValue.value;
+      const type = elWriteType.value;
+      if(!url){ toast('Introduce una URL OPC UA', 'err'); return; }
+      if(!nodeId){ toast('Selecciona una Variable (NodeId)', 'err'); return; }
+      if(valueRaw === ''){ toast('Introduce un valor', 'err'); return; }
+
+      try {
+        const r = await apiWrite(url, nodeId, valueRaw, type);
+        if(r.error){ toast(r.error || 'Error al escribir', 'err'); return; }
+        toast(r.message || 'Valor escrito', 'ok');
+      } catch(e){
+        console.error(e); toast('Error al escribir valor', 'err');
+      }
+    });
+
+    elWriteValue.addEventListener('keydown', (e)=>{
+      if(e.key === 'Enter') elBtnWrite.click();
+    });
+
+    // Inicializar lista de servidores
+    elRefSrv.addEventListener('click', async ()=>{
+      renderServers(await apiServers());
+    });
+    (async ()=> { renderServers(await apiServers()); })();
+
+    // === Tiempo real: UNA SOLA LÍNEA POR VARIABLE ===
+    const socket = io();
+    socket.on('connect', ()=> console.log('SocketIO conectado'));
+
+    function ensureMetricRow(topic, metricName, value){
+      const key = btoa(`${topic}|${metricName}`).replace(/=+$/,'');
+      const rowId = `row-${key}`;
+      let tr = document.getElementById(rowId);
+      const edge = edgeFromTopic(topic);
+
+      if(!tr){
+        tr = document.createElement('tr');
+        tr.id = rowId;
+        tr.dataset.edge = edge;
+        tr.innerHTML = `
+          <td class="mono small">${topic}</td>
+          <td class="small">${metricName}</td>
+          <td class="mono small value-cell"></td>
+        `;
+        liveBody.appendChild(tr);
+      }
+      tr.querySelector('.value-cell').textContent = value;
+      tr.style.display = selectedEdges.has(edge) ? '' : 'none';
+    }
+
+    socket.on('data', (msg)=>{
+      try {
+        const { topic, metrics } = msg || {};
+        (metrics || []).forEach(m => ensureMetricRow(topic, m.name, m.value));
+      } catch(err){ console.error(err); }
+    });
+
+    // Refrescar servidores al cargar
+    window.addEventListener('load', ()=> elRefSrv.click());
+  </script>
+</body>
+</html>
