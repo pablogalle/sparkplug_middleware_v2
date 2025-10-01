@@ -130,22 +130,33 @@ def on_mqtt_message(client, userdata, msg):
     topic = msg.topic
     parts = parse_topic(topic)
 
-    # STATE (JSON)
+    # --- STATE (ONLINE/OFFLINE retenido) ---
     if parts.get("type") == "state":
-        try:
-            payload = json.loads(msg.payload.decode("utf-8"))
-        except Exception:
-            payload = {"raw": msg.payload.decode("utf-8", errors="ignore")}
+        raw = msg.payload.decode("utf-8", errors="ignore").strip()
+
+        # Soporta JSON opcional (por si algún publisher manda {"status":"ONLINE"})
+        status = None
+        if raw.startswith("{") and raw.endswith("}"):
+            try:
+                pj = json.loads(raw)
+                status = (pj.get("status") or pj.get("state") or pj.get("value") or "").strip()
+            except Exception:
+                status = None
+
+        if not status:
+            # caso normal: texto plano
+            status = (raw or "UNKNOWN").strip()
+
+        status = status.upper()
+
         event = {
             "kind": "STATE",
             "host": parts["state_host"],
-            "payload": payload,
+            "status": status,
             "topic": topic,
         }
-        # Enviar a la UI
         socketio.emit("state", event, namespace="/")
-        # No cacheamos STATE dentro de last_values; si quieres, crea un dict aparte.
-        print(f"[MQTT→WS] {topic} :: STATE {payload}")
+        print(f"[MQTT→WS] {topic} :: STATE {status}")
         return
 
     # Sparkplug Proto (NBIRTH/NDATA/DBIRTH/DDATA/DDEATH/NDEATH)
@@ -231,6 +242,37 @@ def remove_server():
         return jsonify({"error": f"No se pudo eliminar {url}: {e}"}), 500
 
 # ======================================================================================
+# API: lazy browse por nodo (para UI “click → expand”)
+# ======================================================================================
+
+@app.route("/api/discover", methods=["GET"])
+def api_discover():
+    """
+    Lazy loading por nodo.
+    Query:
+      url=<opc.tcp://IP:PUERTO>   (obligatorio)
+      nodeId=<ns=...> | root      (opcional; por defecto: root)
+    Respuesta:
+      { "ok": true, "children": [
+          { "name": "...", "nodeId": "ns=2;i=5", "nodeClass": "Variable|Object|...", "hasChildren": true|false, "value": <preview?> },
+          ...
+        ]
+      }
+    """
+    url = request.args.get("url")
+    node_id = request.args.get("nodeId", "root")
+
+    if not url:
+        return jsonify({"ok": False, "error": "Falta parámetro 'url'"}), 400
+
+    try:
+        result = server_manager.browse_children(url, node_id)
+        status = 200 if result.get("ok") else 500
+        return jsonify(result), status
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 500
+
+# ======================================================================================
 # API: browse / subscribe / unsubscribe
 # ======================================================================================
 
@@ -300,15 +342,6 @@ def unsubscribe_nodes():
 
 @app.route("/api/write", methods=["POST"])
 def opcua_write():
-    """
-    Body:
-    {
-      "url": "opc.tcp://IP:PUERTO",
-      "nodeId": "ns=2;i=5",
-      "value": 42,
-      "type": "Int32"   # opcional
-    }
-    """
     data = request.get_json()
     if not data or "url" not in data or "nodeId" not in data:
         return jsonify({"error": "Faltan 'url' o 'nodeId'"}), 400
@@ -316,9 +349,11 @@ def opcua_write():
     node_id = data["nodeId"]
     value = data.get("value")
     dtype = data.get("type")
+    mode  = data.get("mode")  # 'value' | 'dv-value' | 'dv-status' | 'dv-status-ts' | None
+
     try:
-        server_manager.write_value(url, node_id, value, dtype)
-        return jsonify({"ok": True, "message": f"Escrito en {node_id} de {url}."})
+        server_manager.write_value(url, node_id, value, dtype, mode=mode)  # ⬅️ pasa el modo
+        return jsonify({"ok": True, "message": f"Escrito en {node_id} de {url}.", "mode": mode or "auto"})
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 400
 

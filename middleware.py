@@ -31,6 +31,11 @@ DATA_TYPE_MAP = {
     ua.VariantType.DateTime: 16,
     ua.VariantType.Byte: 2,
     ua.VariantType.UInt32: 9,
+
+    ua.VariantType.Int16: 7,
+    ua.VariantType.UInt16: 9,
+    ua.VariantType.SByte: 7,
+    ua.VariantType.UInt64: 9,
 }
 
 def _map_data_type(ua_variant_type) -> int:
@@ -69,6 +74,95 @@ def _browse_recursive(client: Client, node, depth: int, max_depth: int) -> Dict:
         pass
     return item
 
+def _browse_children_once(client: Client, node_id: Optional[str]) -> List[Dict]:
+    """
+    Devuelve solo los hijos directos del nodo indicado.
+    - node_id=None o "root" → hijos de Objects.
+    - No recursivo.
+    - Incluye: name, nodeId, nodeClass, hasChildren y, si es Variable, un preview de value.
+    """
+    if not node_id or node_id == "root":
+        node = client.get_root_node().get_child(["0:Objects"])
+    else:
+        node = client.get_node(node_id)
+
+    out: List[Dict] = []
+    for ch in node.get_children():
+        try:
+            cls = ch.get_node_class()
+            browse = _safe_browse_name(ch)
+            nid = ch.nodeid.to_string()
+
+            # Determinar si tiene hijos (best-effort, sin recursión)
+            has_children = False
+            try:
+                for _ in ch.get_children():
+                    has_children = True
+                    break
+            except Exception:
+                has_children = False
+
+            entry = {
+                "name": browse,
+                "nodeId": nid,
+                "nodeClass": ua.NodeClass(cls).name if isinstance(cls, int) else cls.name,
+                "hasChildren": has_children,
+            }
+
+            # Preview de valor si es Variable (no crítico si falla)
+            if (cls == ua.NodeClass.Variable) or (isinstance(cls, int) and cls == int(ua.NodeClass.Variable)):
+                try:
+                    v = ch.get_value()
+                    entry["value"] = _json_safe(v)
+                except Exception:
+                    entry["value"] = "<unreadable>"
+
+            out.append(entry)
+        except Exception:
+            # No abortar toda la lista por un hijo que falle
+            out.append({"error": f"Failed to read child under {node_id or 'Objects'}"})
+    return out
+
+# --- Helpers JSON-safe ---
+def _json_safe(val, depth=0):
+    """
+    Convierte 'val' a algo serializable por JSON.
+    - Primitivos: tal cual
+    - datetime/date: ISO 8601
+    - bytes: repr corta
+    - listas/tuplas: recursivo (limitando profundidad)
+    - objetos OPC UA / otros: str(val)
+    """
+    import datetime as dt
+
+    if val is None or isinstance(val, (bool, int, float, str)):
+        return val
+
+    if isinstance(val, (dt.datetime, dt.date, dt.time)):
+        try:
+            return val.isoformat()
+        except Exception:
+            return str(val)
+
+    if isinstance(val, bytes):
+        try:
+            # evita payloads largos; podrías usar base64 si prefieres
+            return f"<bytes {len(val)}>"
+        except Exception:
+            return "<bytes>"
+
+    if isinstance(val, (list, tuple)):
+        if depth > 2:  # corta anidación profunda
+            return f"<list len={len(val)}>"
+        return [_json_safe(x, depth + 1) for x in val]
+
+    # Cualquier otro tipo (p. ej. ServerStatusDataType, LocalizedText, ExtensionObject…)
+    try:
+        s = str(val)
+        # Acorta strings gigantes
+        return s if len(s) <= 500 else (s[:500] + "…")
+    except Exception:
+        return "<unserializable>"
 
 # ----------------------------------------
 # Sparkplug converter (EDGE + DEVICES)
@@ -85,6 +179,7 @@ class SparkplugConverter(SubHandler):
         self.broker = broker
         self.port = port
         self.group_id = group_id
+        self._write_pref = 'value'  # 'value' | 'dv-value' | 'dv-status' | 'dv-status-ts'
 
         parsed = urlparse(server_url)
         host = (parsed.hostname or "server").replace(".", "-")
@@ -116,6 +211,19 @@ class SparkplugConverter(SubHandler):
         # 🔁 Control del hilo
         self._running = False
         self._thread: Optional[threading.Thread] = None
+
+    # --- Helper: construir DataValue opcionalmente con status/ts ---
+    def _make_datavalue(self, variant, with_status=False, with_timestamp=False):
+        from opcua import ua
+        dv = ua.DataValue(variant)
+        if with_status:
+            dv.StatusCode = ua.StatusCode(ua.StatusCodes.Good)
+        if with_timestamp:
+            import datetime as dt
+            # Normalmente el servidor ignora/valida; usamos SourceTimestamp
+            dv.SourceTimestamp = dt.datetime.utcnow()
+            # (No solemos setear ServerTimestamp; el server lo pone)
+        return dv
 
     # ---------- MQTT ----------
     def _on_mqtt_connect(self, client, userdata, flags, rc):
@@ -285,7 +393,15 @@ class SparkplugConverter(SubHandler):
             return _browse_recursive(tmp, objects, 0, max_depth)
         finally:
             tmp.disconnect()
-
+    def browse_children(self, node_id: Optional[str] = None) -> Dict:
+        tmp = Client(self.server_url)
+        tmp.connect()
+        try:
+            return {"ok": True, "children": _browse_children_once(tmp, node_id)}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+        finally:
+            tmp.disconnect()
     # ---------- Subscriptions ----------
     def subscribe_nodes(self, node_ids: List[str]):
         """
@@ -562,48 +678,86 @@ class SparkplugConverter(SubHandler):
 
         return ua.Variant(value, vtype)
 
-    def write_value(self, node_id: str, value, dtype: Optional[str] = None) -> bool:
-        """
-        Escribe 'value' en el nodo 'node_id'.
-        - dtype opcional (string) para forzar el tipo: 'Int32','Float','Boolean','String','Double','UInt16','DateTime',...
-        - Si dtype es None, intenta leer el tipo del nodo y castea automáticamente.
-        """
-        # Asegura conexión viva
+    def write_value(self, node_id: str, value, dtype: Optional[str] = None, mode: Optional[str] = None) -> bool:
         self._safe_connect_and_subscribe()
-
         with self._conn_lock:
             node = self._client.get_node(node_id)
 
-            # Determinar tipo destino
-            forced_vtype = self._variant_type_from_string(dtype)
-            if forced_vtype is None:
-                try:
-                    detected = node.get_data_type_as_variant_type()
-                except Exception:
-                    detected = None
-                vtype = detected
-            else:
-                vtype = forced_vtype
-
-            variant = self._coerce_to_variant(value, vtype)
-
-            # Escribir
-            node.set_value(variant)
-
-            # Actualiza cache local (opcional: DDATA inmediato)
+            # (Best-effort) acceso escritura
             try:
-                nid = node.nodeid.to_string()
-                for dkey, d in self.devices.items():
-                    met = d["metrics"].get(nid)
-                    if met:
-                        met["value"] = value
-                        met["timestamp"] = datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-                        # self._publish_data(dkey, changed_node_id=nid)  # si quieres publicar al escribir
-                        break
+                acc = node.get_access_level()
+                if not bool(int(acc) & ua.AccessLevel.CurrentWrite):
+                    raise PermissionError("La variable no es writable (AccessLevel no incluye CurrentWrite).")
             except Exception:
                 pass
 
-        return True
+            # 1) Tipo declarado por UI (opcional) y tipo detectado en servidor
+            forced_vtype = self._variant_type_from_string(dtype)
+            try:
+                detected_vtype = node.get_data_type_as_variant_type()
+            except Exception:
+                detected_vtype = None
+
+            # 2) Construye variant desde el tipo “mejor” disponible
+            def make_variant(vtype):
+                return self._coerce_to_variant(value, vtype)
+
+            # 3) Estrategias en orden (modo preferente + value → dv-*)
+            strategies = []
+            pref = mode or self._write_pref
+            if pref: strategies.append(pref)
+            for s in ('value', 'dv-value', 'dv-status', 'dv-status-ts'):
+                if s not in strategies:
+                    strategies.append(s)
+
+            last_err = None
+
+            # 4) Dos rondas: primero con vtype forzado (si vino), luego con detectado
+            vtype_rounds = [forced_vtype] if forced_vtype is not None else []
+            if detected_vtype not in vtype_rounds:
+                vtype_rounds.append(detected_vtype)
+
+            for vtype in vtype_rounds:
+                variant = make_variant(vtype)
+                for s in strategies:
+                    try:
+                        print(f"[{self.server_url}] ✍️ write_value vtype={vtype} mode={s} → {node_id}")
+                        if s == 'value':
+                            node.write_value(variant)  # SOLO Value
+                        elif s == 'dv-value':
+                            dv = ua.DataValue(variant)
+                            node.set_value(dv)
+                        elif s == 'dv-status':
+                            dv = ua.DataValue(variant); dv.StatusCode = ua.StatusCode(ua.StatusCodes.Good)
+                            node.set_value(dv)
+                        elif s == 'dv-status-ts':
+                            import datetime as dt
+                            dv = ua.DataValue(variant); dv.StatusCode = ua.StatusCode(ua.StatusCodes.Good)
+                            dv.SourceTimestamp = dt.datetime.utcnow()
+                            node.set_value(dv)
+                        else:
+                            raise ValueError(f"Estrategia desconocida: {s}")
+
+                        # Éxito → cachea preferencia y actualiza cache local
+                        self._write_pref = s
+                        try:
+                            nid = node.nodeid.to_string()
+                            for dkey, d in self.devices.items():
+                                met = d["metrics"].get(nid)
+                                if met:
+                                    met["value"] = value
+                                    met["timestamp"] = datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+                                    break
+                        except Exception:
+                            pass
+                        return True
+
+                    except Exception as e:
+                        # Si es BadTypeMismatch y aún no probamos con el tipo detectado, el bucle exterior se encargará
+                        last_err = e
+                        continue
+
+            raise last_err if last_err else RuntimeError("No se pudo escribir con ninguna estrategia")
 
     def write_by_browsepath(self, starting_node_id: str, path: List[str], value, dtype: Optional[str] = None) -> bool:
         """
@@ -745,6 +899,21 @@ class ServerManager:
             return _browse_recursive(tmp, objects, 0, max_depth)
         finally:
             tmp.disconnect()
+    def browse_children(self, server_url: str, node_id: Optional[str] = None) -> Dict:
+        """
+        Lazy loading por nodo:
+        - node_id=None o "root" → hijos de Objects.
+        - Usa cliente temporal para no tocar la sesión del worker.
+        """
+        tmp = Client(server_url)
+        tmp.connect()
+        try:
+            children = _browse_children_once(tmp, node_id)
+            return {"ok": True, "children": children}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+        finally:
+            tmp.disconnect()
 
     def subscribe_nodes(self, server_url: str, node_ids: List[str]):
         conv = self._converters.get(server_url)
@@ -760,12 +929,13 @@ class ServerManager:
             return
         conv.unsubscribe_nodes(node_ids)
 
-    def write_value(self, server_url: str, node_id: str, value, dtype: Optional[str] = None) -> bool:
+    def write_value(self, server_url: str, node_id: str, value, dtype: Optional[str] = None, mode: Optional[str] = None) -> bool:
         conv = self._converters.get(server_url)
         if conv is None:
             self.add_server(server_url)
             conv = self._converters[server_url]
-        return conv.write_value(node_id, value, dtype)
+        return conv.write_value(node_id, value, dtype, mode=mode)
+
 
     def write_by_browsepath(self, server_url: str, starting_node_id: str, path: List[str], value, dtype: Optional[str] = None) -> bool:
         conv = self._converters.get(server_url)

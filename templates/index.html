@@ -60,7 +60,6 @@
     .subheader { display:flex; justify-content:space-between; align-items:center; margin-bottom:6px; }
     .subheader .small { opacity:.9; }
     .tbl .muted { color: #8892a6; }
-    /* ============================================== */
   </style>
 </head>
 <body>
@@ -74,13 +73,6 @@
           <div class="row wrap" style="flex:1 1 auto; min-width: 320px;">
             <label for="opcUrl">URL OPC UA</label>
             <input id="opcUrl" type="text" placeholder="opc.tcp://IP:4840" style="width: 340px" />
-            <label for="maxDepth">Profundidad</label>
-            <select id="maxDepth">
-              <option value="1">1</option>
-              <option value="2" selected>2</option>
-              <option value="3">3</option>
-              <option value="4">4</option>
-            </select>
             <button class="primary" id="btnBrowse">Explorar</button>
           </div>
           <div class="row wrap">
@@ -105,12 +97,22 @@
           <div class="row" style="flex:1 1 180px; min-width:180px">
             <label for="writeType">Tipo</label>
             <select id="writeType">
-              <option value="String">String</option>
+              <option value="">Auto (detectar)</option>
               <option value="Boolean">Boolean</option>
+              <option value="SByte">SByte</option>
+              <option value="Byte">Byte</option>
+              <option value="Int16">Int16</option>
+              <option value="UInt16">UInt16</option>
               <option value="Int32">Int32</option>
+              <option value="UInt32">UInt32</option>
+              <option value="Int64">Int64</option>
+              <option value="UInt64">UInt64</option>
               <option value="Float">Float</option>
               <option value="Double">Double</option>
+              <option value="String">String</option>
+              <option value="DateTime">DateTime</option>
             </select>
+
           </div>
           <div class="row" style="flex:1 1 220px; min-width:220px">
             <label for="writeValue">Valor</label>
@@ -120,12 +122,11 @@
             <button class="primary" id="btnWrite">Escribir valor</button>
           </div>
         </div>
-        <div class="small muted" id="writeHint">Consejo: tras explorar, este selector se llena con las Variables encontradas. También puedes pulsar <span class="kbd">Usar selección</span>.</div>
+        <div class="small muted" id="writeHint">Consejo: el combo se rellena conforme expandes ramas y aparecen Variables. También puedes pulsar <span class="kbd">Usar selección</span>.</div>
       </div>
 
-      <!-- Right column: ahora con 3 tarjetas: Servidores, Estado (STATE), Live Data + Filtros por jerarquía -->
+      <!-- Right column: Servidores, Estado (STATE), Live Data + Filtros -->
       <div class="right-grid">
-        <!-- Servidores activos -->
         <div class="card sub">
           <div class="subheader">
             <h3 class="section-title">Servidores activos</h3>
@@ -135,7 +136,6 @@
           <div id="servers" class="scroll small"></div>
         </div>
 
-        <!-- Estado STATE -->
         <div class="card sub">
           <div class="subheader">
             <h3 class="section-title">Estado de Edge Nodes (STATE)</h3>
@@ -144,7 +144,6 @@
           <div id="stateList" class="state-list small"></div>
         </div>
 
-        <!-- Live data + filtros jerárquicos -->
         <div class="card sub">
           <div class="subheader">
             <h3 class="section-title">Datos en tiempo real</h3>
@@ -173,13 +172,12 @@
   <!-- Cliente Socket.IO -->
   <script src="https://cdn.socket.io/4.7.5/socket.io.min.js" crossorigin="anonymous"></script>
   <script>
-    // Utils cortos
+    // Utils
     const qs = (s, el=document) => el.querySelector(s);
     const qsa = (s, el=document) => Array.from(el.querySelectorAll(s));
 
-    // ====== Elementos izquierda: browse + write ======
+    // ====== Izquierda: lazy browse + write ======
     const elUrl = qs('#opcUrl');
-    const elDepth = qs('#maxDepth');
     const elBrowse = qs('#btnBrowse');
     const elTree = qs('#tree');
     const elSelCount = qs('#selCount');
@@ -194,7 +192,7 @@
     const elBtnWrite = qs('#btnWrite');
     const elBtnUseSel = qs('#btnUseSelection');
 
-    // ====== Elementos derecha: servidores, state, filtros, live table ======
+    // ====== Derecha: servidores, state, filtros, live table ======
     const elServers = qs('#servers');
     const elRefSrv = qs('#btnRefreshServers');
     const elStateList = qs('#stateList');
@@ -207,10 +205,8 @@
 
     const liveBody = qs('#liveBody');
 
-    // Selección de edges (para mostrar/ocultar filas)
     const selectedEdges = new Set();
 
-    // === Helpers UI ===
     function toast(msg, type='info'){
       const el = qs('#toast');
       el.textContent = msg;
@@ -224,88 +220,114 @@
       elSelCount.textContent = n;
     }
 
-    // === Browse → construir lista de variables para el combo de escritura ===
-    let lastBrowseVars = []; // { name, nodeId }
-
-    function pushBrowseVarsFromTreeNode(node){
-      if(node.nodeClass === 'Variable'){
-        lastBrowseVars.push({ name: node.browseName, nodeId: node.nodeId });
-      }
-      (node.children || []).forEach(pushBrowseVarsFromTreeNode);
+    // ===== Lazy API =====
+    async function apiDiscover(url, nodeId='root'){
+      const q = new URLSearchParams({ url, nodeId });
+      const res = await fetch('/api/discover?' + q.toString());
+      return res.json();
     }
 
-    function refreshWriteNodeOptions(){
-      const current = elWriteNode.value;
-      elWriteNode.innerHTML = '';
-      if(!lastBrowseVars.length){
-        const opt = document.createElement('option');
-        opt.value = '';
-        opt.textContent = '— (sin variables) —';
-        elWriteNode.appendChild(opt);
-        return;
+    // ===== Poblado incremental del combo de escritura =====
+    const writeOptionsSet = new Set(); // evita duplicados por nodeId
+    function addWriteOption(name, nodeId){
+      if (writeOptionsSet.has(nodeId)) return;
+      writeOptionsSet.add(nodeId);
+      const opt = document.createElement('option');
+      opt.value = nodeId;
+      opt.textContent = `${name}  ·  ${nodeId}`;
+      elWriteNode.appendChild(opt);
+    }
+    function ensureWriteComboHeader(){
+      if (!elWriteNode.childElementCount){
+        const opt0 = document.createElement('option');
+        opt0.value = '';
+        opt0.textContent = '— (sin variables) —';
+        elWriteNode.appendChild(opt0);
       }
-      lastBrowseVars.forEach(v=>{
-        const opt = document.createElement('option');
-        opt.value = v.nodeId;
-        opt.textContent = `${v.name}  ·  ${v.nodeId}`;
-        elWriteNode.appendChild(opt);
+    }
+
+    // ===== Render de nodos (lazy) =====
+    function makeNodeRow(n){
+      const isVar = n.nodeClass === 'Variable';
+      const row = document.createElement('div');
+      row.className = 'node ' + (isVar ? 'var' : '');
+      row.innerHTML = `
+        ${isVar ? `<input type="checkbox" class="node-checkbox" data-nodeid="${n.nodeId}">` : ''}
+        <span class="badge">${n.nodeClass}</span>
+        <span class="mono">${n.name || n.browseName || ''}</span>
+        <span class="muted mono">${n.nodeId}</span>
+        ${isVar && n.value !== undefined ? `<span class="muted mono">· ${String(n.value)}</span>` : ''}
+      `;
+      return row;
+    }
+
+    function renderChildren(container, children){
+      container.innerHTML = '';
+      children.forEach(n=>{
+        if (n.hasChildren && n.nodeClass !== 'Variable'){
+          const det = document.createElement('details');
+          const sum = document.createElement('summary');
+          sum.appendChild(makeNodeRow(n));
+          det.appendChild(sum);
+          // contenedor hijos
+          const wrap = document.createElement('div');
+          wrap.className = 'children';
+          wrap.dataset.parentId = n.nodeId;
+          det.appendChild(wrap);
+          // hook: cargar al abrir por primera vez
+          det.addEventListener('toggle', async () => {
+            if (!det.open) return;
+            if (wrap.dataset.loaded === '1') return;
+            wrap.innerHTML = `<div class="small muted">Cargando…</div>`;
+            const url = elUrl.value.trim();
+            const res = await apiDiscover(url, n.nodeId);
+            if (!res.ok){ wrap.innerHTML = `<div class="small" style="color:#f87171">${res.error||'Error'}</div>`; return; }
+            renderChildren(wrap, res.children || []);
+            wrap.dataset.loaded = '1';
+          }, { once: true });
+          container.appendChild(det);
+        } else {
+          const leaf = makeNodeRow(n);
+          container.appendChild(leaf);
+        }
+
+        // si es Variable, añadir al combo de escritura
+        if (n.nodeClass === 'Variable'){
+          addWriteOption(n.name || n.browseName || n.nodeId, n.nodeId);
+        }
       });
-      const found = qsa('option', elWriteNode).find(o => o.value === current);
-      if(found) elWriteNode.value = current;
-    }
 
-    function renderNode(node){
-      const isVar = node.nodeClass === 'Variable';
-      const hasChildren = (node.children && node.children.length);
-      const container = document.createElement(hasChildren ? 'details' : 'div');
-      if(hasChildren) {
-        const sum = document.createElement('summary');
-        sum.innerHTML = `<div class="node ${isVar? 'var':''}">
-          ${isVar ? `<input type="checkbox" class="node-checkbox" data-nodeid="${node.nodeId}">` : ''}
-          <span class="badge">${node.nodeClass}</span>
-          <span class="mono">${node.browseName}</span>
-          <span class="muted mono">${node.nodeId}</span>
-        </div>`;
-        container.appendChild(sum);
-        node.children.forEach(ch => container.appendChild(renderNode(ch)));
-      } else {
-        container.className = 'node ' + (isVar? 'var':'');
-        container.innerHTML = `
-          ${isVar ? `<input type="checkbox" class="node-checkbox" data-nodeid="${node.nodeId}">` : ''}
-          <span class="badge">${node.nodeClass}</span>
-          <span class="mono">${node.browseName}</span>
-          <span class="muted mono">${node.nodeId}</span>
-        `;
-      }
-      return container;
-    }
-
-    function renderTree(tree){
-      elTree.innerHTML = '';
-      const rootTitle = document.createElement('div');
-      rootTitle.className = 'muted';
-      rootTitle.textContent = 'Resultados (desde Objects)';
-      elTree.appendChild(rootTitle);
-      elTree.appendChild(renderNode(tree));
-
-      lastBrowseVars = [];
-      pushBrowseVarsFromTreeNode(tree);
-      refreshWriteNodeOptions();
-
-      elTree.addEventListener('change', (ev)=>{
+      // actualizar contador de seleccionados
+      container.addEventListener('change', (ev)=>{
         if(ev.target.classList.contains('node-checkbox')) updateSelectedCount();
-      }, { once: true });
+      });
       updateSelectedCount();
     }
 
-    // === API helpers ===
-    async function apiBrowse(url, maxDepth){
-      const res = await fetch('/api/browse', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url, maxDepth: Number(maxDepth) })
-      });
-      return res.json();
+    async function loadRoot(){
+      const url = elUrl.value.trim();
+      if(!url){ toast('Introduce una URL OPC UA', 'err'); return; }
+      elInfo.textContent = 'Explorando raíz (Objects)…';
+      elTree.innerHTML = '';
+      ensureWriteComboHeader();
+      try{
+        const res = await apiDiscover(url, 'root');
+        if(!res.ok){ elInfo.textContent=''; toast(res.error || 'Error en discover', 'err'); return; }
+        const title = document.createElement('div');
+        title.className = 'muted';
+        title.textContent = 'Resultados (desde Objects) – haz click para expandir';
+        elTree.appendChild(title);
+        const box = document.createElement('div');
+        elTree.appendChild(box);
+        renderChildren(box, res.children || []);
+        elInfo.textContent = `URL: ${url}`;
+        toast('Exploración lista', 'ok');
+      }catch(e){
+        console.error(e); elInfo.textContent=''; toast('Error al explorar', 'err');
+      }
     }
+
+    // === API auxiliares (restantes igual que antes) ===
     async function apiSubscribe(url, nodeIds){
       const res = await fetch('/api/subscribe', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -405,7 +427,6 @@
 
     // === Estado (STATE) ===
     const stateCache = new Map(); // host -> {online, timestamp}
-
     function renderStateList(){
       elStateList.innerHTML = '';
       if(!stateCache.size){
@@ -443,7 +464,6 @@
       const groupList = Object.keys(groups).sort();
       fillSelect(elFltGroup, groupList, 'Grupo (todos)');
 
-      // Edge/Device se rellenan al cambiar Group
       fillSelect(elFltEdge, [], 'Edge (todos)');
       fillSelect(elFltDevice, [], 'Device (todos)');
 
@@ -464,7 +484,7 @@
       });
     }
 
-    // === Live table: única fila por (topic, metric) ===
+    // === Live table: una fila por (topic, metric) ===
     function edgeFromTopic(topic){ const parts = String(topic).split('/'); return parts[3] || ''; }
     function verbFromTopic(topic){ const parts = String(topic).split('/'); return parts[2] || ''; }
 
@@ -495,40 +515,52 @@
     const socket = io();
     socket.on('connect', ()=> console.log('SocketIO conectado'));
 
-    // Mensajes Sparkplug con métricas
     socket.on('data', (msg)=>{
       try {
         const { topic, metrics } = msg || {};
         (metrics || []).forEach(m => ensureMetricRow(topic, m.name, m.value));
+        (function updateEdgeStateFromNDATA(){
+          const { topic, metrics } = msg || {};
+          const verb = verbFromTopic(topic);
+          const parts = String(topic).split('/');
+          const hasDevice = parts.length > 5; // spBv1.0/<g>/<verb>/<edge>/<device?>
+
+          if (verb === 'NDATA' && !hasDevice) {
+            const m = (metrics || []).find(x => String(x.name).toLowerCase() === 'opcua_connected');
+            if (m && typeof m.value !== 'undefined') {
+              const edge = edgeFromTopic(topic);
+              stateCache.set(edge, { online: !!m.value, timestamp: Date.now() });
+              renderStateList();
+            }
+          }
+        })();
       } catch(err){ console.error(err); }
     });
-
-    // Mensajes STATE
+    
     socket.on('state', (event)=>{
       try{
-        const { host, payload } = event || {};
+        // Backend nuevo: { host, status } con status = "ONLINE" | "OFFLINE"
+        // Soporta también el formato anterior con { payload:{online, timestamp} }
+        const { host } = event || {};
         if(!host) return;
-        stateCache.set(host, { online: !!payload.online, timestamp: payload.timestamp });
+
+        let online = false;
+        let ts = Date.now();
+
+        if ('status' in event) {
+          online = String(event.status || '').toUpperCase() === 'ONLINE';
+        } else if (event.payload) {
+          online = !!event.payload.online;
+          ts = event.payload.timestamp || ts;
+        }
+
+        stateCache.set(host, { online, timestamp: ts });
         renderStateList();
       } catch(e){ console.error(e); }
     });
 
     // === Acciones UI ===
-    elBrowse.addEventListener('click', async ()=>{
-      const url = elUrl.value.trim();
-      const depth = elDepth.value;
-      if(!url){ toast('Introduce una URL OPC UA', 'err'); return; }
-      elInfo.textContent = 'Explorando…';
-      try {
-        const data = await apiBrowse(url, depth);
-        if(data.error){ toast(data.error, 'err'); elInfo.textContent=''; return; }
-        renderTree(data.tree);
-        elInfo.textContent = `URL: ${data.url} · profundidad: ${depth}`;
-        toast('Exploración completada', 'ok');
-      } catch(e){
-        console.error(e); toast('Error al explorar', 'err'); elInfo.textContent='';
-      }
-    });
+    elBrowse.addEventListener('click', loadRoot);
 
     elSubscribe.addEventListener('click', async ()=>{
       const url = elUrl.value.trim();
@@ -560,12 +592,8 @@
       const first = qsa('.node-checkbox:checked', elTree)[0];
       if(!first){ toast('Marca una Variable en el árbol para usar su NodeId', 'err'); return; }
       const nodeId = first.dataset.nodeid;
-      let opt = qsa('option', elWriteNode).find(o => o.value === nodeId);
-      if(!opt){
-        opt = document.createElement('option');
-        opt.value = nodeId;
-        opt.textContent = `${nodeId}`;
-        elWriteNode.appendChild(opt);
+      if(!writeOptionsSet.has(nodeId)){
+        addWriteOption(nodeId, nodeId); // nombre = nodeId si no lo tenemos
       }
       elWriteNode.value = nodeId;
       toast('NodeId cargado desde la selección', 'ok');
@@ -581,7 +609,7 @@
       if(valueRaw === ''){ toast('Introduce un valor', 'err'); return; }
       try {
         const r = await apiWrite(url, nodeId, valueRaw, type);
-        if(r.error){ toast(r.error || 'Error al escribir', 'err'); return; }
+        if(r.error || r.ok === false){ toast(r.error || 'Error al escribir', 'err'); return; }
         toast(r.message || 'Valor escrito', 'ok');
       } catch(e){
         console.error(e); toast('Error al escribir valor', 'err');
@@ -589,12 +617,11 @@
     });
     elWriteValue.addEventListener('keydown', (e)=>{ if(e.key === 'Enter') elBtnWrite.click(); });
 
-    // Filtros jerárquicos: cargar /api/hierarchy
+    // Filtros jerárquicos
     async function initHierarchyUI(){
       try { await loadHierarchy(); } catch(e){ console.error(e); }
     }
 
-    // Cargar últimos valores según filtro
     elBtnLoadLast.addEventListener('click', async ()=>{
       const params = {};
       if(elFltGroup.value) params.group = elFltGroup.value;
@@ -603,11 +630,10 @@
 
       try {
         const data = await apiLast(params);
-        // pintar en la tabla (reutilizamos ensureMetricRow generando un topic sintético)
         (data.items || []).forEach(it=>{
           const g = it.group || '—';
           const e = it.edge || '—';
-          const d = it.device || ''; // puede ser null
+          const d = it.device || '';
           const topic = d
             ? `spBv1.0/${g}/DDATA/${e}/${d}`
             : `spBv1.0/${g}/NDATA/${e}`;
@@ -617,7 +643,6 @@
       } catch(e){ console.error(e); toast('Error al cargar últimos valores', 'err'); }
     });
 
-    // Botón REBIRTH (NCMD/DCMD)
     elBtnRebirth.addEventListener('click', async ()=>{
       const group = elFltGroup.value || undefined;
       const edge = elFltEdge.value || undefined;
@@ -635,12 +660,59 @@
     });
 
     // Inicializaciones
-    elRefSrv.addEventListener('click', async ()=>{ renderServers(await apiServers()); });
+    const renderServersAndFilter = async ()=>{ renderServers(await apiServers()); };
+    elRefSrv.addEventListener('click', renderServersAndFilter);
     window.addEventListener('load', async ()=>{
       try {
-        // Servidores + filtros jerárquicos al cargar
         renderServers(await apiServers());
         await initHierarchyUI();
+      } catch(e){ console.error(e); }
+    });
+
+    // === Live table (socket ya definido más abajo) ===
+  </script>
+
+  <script>
+    // Socket ya cargado arriba
+    const socket2 = io();
+    socket2.on('connect', ()=> console.log('SocketIO conectado (tabla live)'));
+    socket2.on('data', (msg)=>{
+      try {
+        const { topic, metrics } = msg || {};
+        (metrics || []).forEach(m => {
+          const key = btoa(`${topic}|${m.name}`).replace(/=+$/,'');
+          let tr = document.getElementById(`row-${key}`);
+          if(!tr){
+            // se creará por el script anterior; por seguridad replicamos:
+            const edge = (String(topic).split('/')[3] || '');
+            const verb = (String(topic).split('/')[2] || '');
+            tr = document.createElement('tr');
+            tr.id = `row-${key}`;
+            tr.dataset.edge = edge;
+            tr.innerHTML = `
+              <td class="mono small">${topic}</td>
+              <td class="small"><span class="badge verb">${verb}</span></td>
+              <td class="small">${m.name}</td>
+              <td class="mono small value-cell"></td>
+            `;
+            document.getElementById('liveBody').appendChild(tr);
+          }
+          tr.querySelector('.value-cell').textContent = m.value;
+        });
+        (function updateEdgeStateFromNDATA(){
+          const verb = verbFromTopic(topic);
+          const parts = String(topic).split('/');
+          const hasDevice = parts.length > 5;
+
+          if (verb === 'NDATA' && !hasDevice) {
+            const m = (metrics || []).find(x => String(x.name).toLowerCase() === 'opcua_connected');
+            if (m && typeof m.value !== 'undefined') {
+              const edge = edgeFromTopic(topic);
+              stateCache.set(edge, { online: !!m.value, timestamp: Date.now() });
+              renderStateList();
+            }
+          }
+        })();
       } catch(e){ console.error(e); }
     });
   </script>
