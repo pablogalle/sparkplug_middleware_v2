@@ -247,26 +247,22 @@ def remove_server():
 
 @app.route("/api/discover", methods=["GET"])
 def api_discover():
-    """
-    Lazy loading por nodo.
-    Query:
-      url=<opc.tcp://IP:PUERTO>   (obligatorio)
-      nodeId=<ns=...> | root      (opcional; por defecto: root)
-    Respuesta:
-      { "ok": true, "children": [
-          { "name": "...", "nodeId": "ns=2;i=5", "nodeClass": "Variable|Object|...", "hasChildren": true|false, "value": <preview?> },
-          ...
-        ]
-      }
-    """
     url = request.args.get("url")
     node_id = request.args.get("nodeId", "root")
-
     if not url:
         return jsonify({"ok": False, "error": "Falta parámetro 'url'"}), 400
-
     try:
-        result = server_manager.browse_children(url, node_id)
+        inc_v = request.args.get("value") in ("1","true","True","yes")
+        try:
+            offset = int(request.args.get("offset", 0))
+        except Exception:
+            offset = 0
+        try:
+            limit = int(request.args.get("limit", 100))
+        except Exception:
+            limit = 100
+
+        result = server_manager.browse_children(url, node_id, include_value=inc_v, offset=offset, limit=limit)
         status = 200 if result.get("ok") else 500
         return jsonify(result), status
     except Exception as e:

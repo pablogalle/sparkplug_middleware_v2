@@ -7,7 +7,7 @@ import paho.mqtt.client as mqtt
 from core.sparkplug_b_pb2 import Payload
 import os
 # Importamos nuestro ServerManager desde middleware.py
-from middleware import ServerManager
+from _backup_middleware import ServerManager
 
 app = Flask(__name__)
 socketio = SocketIO(app, cors_allowed_origins="*", async_mode="eventlet")

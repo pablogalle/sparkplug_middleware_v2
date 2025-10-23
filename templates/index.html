@@ -60,6 +60,12 @@
     .subheader { display:flex; justify-content:space-between; align-items:center; margin-bottom:6px; }
     .subheader .small { opacity:.9; }
     .tbl .muted { color: #8892a6; }
+
+    .node.struct .badge { border-color:#4a3a2a; color:#f6d6a6; } /* etiqueta Structure */
+    .chev { display:inline-block; font-size:12px; transform: translateY(-1px) rotate(0deg); transition: transform .15s; opacity:.9; }
+    details[open] > summary .chev { transform: translateY(-1px) rotate(90deg); }
+    /* Opcional: resalta filas expandibles al pasar el ratón */
+    summary:hover .mono { text-decoration: underline dotted; }
   </style>
 </head>
 <body>
@@ -221,11 +227,47 @@
     }
 
     // ===== Lazy API =====
-    async function apiDiscover(url, nodeId='root'){
-      const q = new URLSearchParams({ url, nodeId });
+    const discoverCache = new Map(); // key = `${url}|${nodeId}` -> children[]
+    // Prefetch control (desactivado por defecto; ver más abajo)
+    const PREFETCH_ENABLED = false;
+    const PREFETCH_MAX_CONCURRENCY = 2;
+    let prefetchInFlight = 0;
+    const prefetchQueue = [];
+    async function apiDiscover(url, nodeId='root', offset=0, limit=100){
+      const key = `${url}|${nodeId}`;
+      const q = new URLSearchParams({ url, nodeId, offset: String(offset), limit: String(limit) /*, value:'0'*/ });
       const res = await fetch('/api/discover?' + q.toString());
-      return res.json();
+      const json = await res.json();
+      if (json && json.ok){
+        const prev = discoverCache.get(key) || { items: [], total: json.total || 0 };
+        prev.items = prev.items.concat(json.children || []);
+        prev.total = json.total ?? prev.total;
+        discoverCache.set(key, prev);
+      }
+      return json;
     }
+
+
+    function schedulePrefetch(url, nodeId){
+      if (!PREFETCH_ENABLED) return;
+      const key = `${url}|${nodeId}`;
+      if (discoverCache.has(key)) return;
+      prefetchQueue.push({ url, nodeId });
+      runPrefetchLoop();
+    }
+
+    async function runPrefetchLoop(){
+      if (!PREFETCH_ENABLED) return;
+      while (prefetchInFlight < PREFETCH_MAX_CONCURRENCY && prefetchQueue.length){
+        const job = prefetchQueue.shift();
+        prefetchInFlight++;
+        apiDiscover(job.url, job.nodeId).finally(()=>{
+          prefetchInFlight--;
+          runPrefetchLoop();
+        });
+      }
+    }
+
 
     // ===== Poblado incremental del combo de escritura =====
     const writeOptionsSet = new Set(); // evita duplicados por nodeId
@@ -249,59 +291,194 @@
     // ===== Render de nodos (lazy) =====
     function makeNodeRow(n){
       const isVar = n.nodeClass === 'Variable';
+      const isStruct = isVar && (n.isStructure === true);
+      const isArray  = isVar && (n.isArray === true || (typeof n.valueRank === 'number' && n.valueRank >= 1));
+
       const row = document.createElement('div');
-      row.className = 'node ' + (isVar ? 'var' : '');
+      row.className = 'node ' + (isStruct ? 'struct' : (isVar ? 'var' : ''));
+
+      const badgeText = isStruct ? 'Structure' : (isArray ? 'Array' : (isVar ? 'Variable' : (n.nodeClass || '')));
+      const checkboxHTML = (isVar && !isStruct && !isArray)
+        ? `<input type="checkbox" class="node-checkbox" data-nodeid="${n.nodeId}">`
+        : '';
+
       row.innerHTML = `
-        ${isVar ? `<input type="checkbox" class="node-checkbox" data-nodeid="${n.nodeId}">` : ''}
-        <span class="badge">${n.nodeClass}</span>
+        ${checkboxHTML}
+        <span class="badge">${badgeText}</span>
         <span class="mono">${n.name || n.browseName || ''}</span>
         <span class="muted mono">${n.nodeId}</span>
-        ${isVar && n.value !== undefined ? `<span class="muted mono">· ${String(n.value)}</span>` : ''}
+        ${isVar && !isStruct && n.value !== undefined ? `<span class="muted mono">· ${String(n.value)}</span>` : ''}
       `;
       return row;
     }
 
+
     function renderChildren(container, children){
       container.innerHTML = '';
-      children.forEach(n=>{
-        if (n.hasChildren && n.nodeClass !== 'Variable'){
-          const det = document.createElement('details');
-          const sum = document.createElement('summary');
-          sum.appendChild(makeNodeRow(n));
-          det.appendChild(sum);
-          // contenedor hijos
-          const wrap = document.createElement('div');
-          wrap.className = 'children';
-          wrap.dataset.parentId = n.nodeId;
-          det.appendChild(wrap);
-          // hook: cargar al abrir por primera vez
-          det.addEventListener('toggle', async () => {
-            if (!det.open) return;
-            if (wrap.dataset.loaded === '1') return;
-            wrap.innerHTML = `<div class="small muted">Cargando…</div>`;
-            const url = elUrl.value.trim();
-            const res = await apiDiscover(url, n.nodeId);
-            if (!res.ok){ wrap.innerHTML = `<div class="small" style="color:#f87171">${res.error||'Error'}</div>`; return; }
-            renderChildren(wrap, res.children || []);
-            wrap.dataset.loaded = '1';
-          }, { once: true });
-          container.appendChild(det);
-        } else {
-          const leaf = makeNodeRow(n);
-          container.appendChild(leaf);
-        }
+      let i = 0;
+      const CHUNK = 100; // pinta más por frame para menos repaints
 
-        // si es Variable, añadir al combo de escritura
-        if (n.nodeClass === 'Variable'){
-          addWriteOption(n.name || n.browseName || n.nodeId, n.nodeId);
-        }
-      });
+      function paintChunk(){
+        const frag = document.createDocumentFragment();
+        for (let c=0; c<CHUNK && i<children.length; c++, i++){
+          const n = children[i];
 
-      // actualizar contador de seleccionados
+          const isVar = n.nodeClass === 'Variable';
+          const isStruct = isVar && !!n.isStructure === true;
+          const isArray  = isVar && (n.isArray === true || (typeof n.valueRank === 'number' && n.valueRank >= 1));
+
+          if (n.hasChildren && (!isVar || isStruct || isArray)) {
+            const det = document.createElement('details');
+            const sum = document.createElement('summary');
+
+            // Chevron a la izquierda para dar feedback visual de que es desplegable
+            const head = document.createElement('div');
+            head.style.display = 'flex';
+            head.style.alignItems = 'center';
+            head.style.gap = '6px';
+            head.innerHTML = `<span class="chev">▸</span>`;
+            head.appendChild(makeNodeRow(n));
+            sum.appendChild(head);
+
+            det.appendChild(sum);
+
+            const wrap = document.createElement('div');
+            wrap.className = 'children';
+            wrap.dataset.parentId = n.nodeId;
+            det.appendChild(wrap);
+
+            det.addEventListener('toggle', async () => {
+              if (!det.open) return;
+              if (wrap.dataset.loaded === '1') return;
+              wrap.innerHTML = `<div class="small muted">Cargando…</div>`;
+              const url = elUrl.value.trim();
+              wrap.dataset.loaded = '1';
+              const r = await apiDiscover(url, n.nodeId, 0, 100);
+              if (!r.ok){ wrap.innerHTML = `<div class="small" style="color:#f87171">${r.error||'Error'}</div>`; return; }
+              const keyChild = `${url}|${n.nodeId}`;
+              const cacheChild = discoverCache.get(keyChild) || { items: [] };
+              renderChildren(wrap, cacheChild.items || []);
+              if (r.more){
+                makeLoadMore(wrap, n.nodeId, 100, cacheChild.items.length);
+              }
+            }, { once: true });
+
+            frag.appendChild(det);
+          } else {
+            const leaf = makeNodeRow(n);
+            frag.appendChild(leaf);
+          }
+
+          if (n.nodeClass === 'Variable' && !(n.hasChildren)){ // solo variables simples
+            addWriteOption(n.name || n.browseName || n.nodeId, n.nodeId);
+          }
+        }
+        container.appendChild(frag);
+        if (i < children.length) requestAnimationFrame(paintChunk);
+      }
+
+      paintChunk();
+
       container.addEventListener('change', (ev)=>{
         if(ev.target.classList.contains('node-checkbox')) updateSelectedCount();
       });
       updateSelectedCount();
+    }
+
+    function appendChildren(container, children){
+      let i = 0;
+      const CHUNK = 100;
+      function paintChunk(){
+        const frag = document.createDocumentFragment();
+        for (let c=0; c<CHUNK && i<children.length; c++, i++){
+          const n = children[i];
+          const isVar = n.nodeClass === 'Variable';
+          const isStruct = isVar && !!n.hasChildren;
+          const isArray  = isVar && (n.isArray === true || (typeof n.valueRank === 'number' && n.valueRank >= 1));
+
+          if (n.hasChildren && (!isVar || isStruct || isArray)) {
+            const det = document.createElement('details');
+            const sum = document.createElement('summary');
+
+            // Chevron a la izquierda para dar feedback visual de que es desplegable
+            const head = document.createElement('div');
+            head.style.display = 'flex';
+            head.style.alignItems = 'center';
+            head.style.gap = '6px';
+            head.innerHTML = `<span class="chev">▸</span>`;
+            head.appendChild(makeNodeRow(n));
+            sum.appendChild(head);
+
+            det.appendChild(sum);
+
+            const wrap = document.createElement('div');
+            wrap.className = 'children';
+            wrap.dataset.parentId = n.nodeId;
+            det.appendChild(wrap);
+
+            det.addEventListener('toggle', async () => {
+              if (!det.open) return;
+              if (wrap.dataset.loaded === '1') return;
+              wrap.innerHTML = `<div class="small muted">Cargando…</div>`;
+              const url = elUrl.value.trim();
+              wrap.dataset.loaded = '1';
+              const r = await apiDiscover(url, n.nodeId, 0, 100);
+              if (!r.ok){ wrap.innerHTML = `<div class="small" style="color:#f87171">${r.error||'Error'}</div>`; return; }
+              const keyChild = `${url}|${n.nodeId}`;
+              const cacheChild = discoverCache.get(keyChild) || { items: [] };
+              renderChildren(wrap, cacheChild.items || []);
+              if (r.more){
+                makeLoadMore(wrap, n.nodeId, 100, cacheChild.items.length);
+              }
+            }, { once: true });
+
+            frag.appendChild(det);
+          } else {
+            const leaf = makeNodeRow(n);
+            frag.appendChild(leaf);
+          }
+          if (n.nodeClass === 'Variable' && !(n.hasChildren)){ // solo variables simples
+            addWriteOption(n.name || n.browseName || n.nodeId, n.nodeId);
+          }
+        }
+        container.appendChild(frag);
+        if (i < children.length) requestAnimationFrame(paintChunk);
+      }
+      paintChunk();
+    }
+    function makeLoadMore(container, nodeId, pageSize, already){
+      const url = elUrl.value.trim();
+      const btn = document.createElement('button');
+      btn.textContent = 'Cargar más…';
+      btn.className = 'btn';
+      btn.style.margin = '6px 0';
+      const wrapBtn = document.createElement('div');
+      wrapBtn.appendChild(btn);
+      container.appendChild(wrapBtn);
+
+      btn.addEventListener('click', async ()=>{
+        btn.disabled = true;
+        btn.textContent = 'Cargando…';
+        try{
+          const r = await apiDiscover(url, nodeId, already, pageSize);
+          if(!r.ok){ btn.textContent='Error'; return; }
+          const key = `${url}|${nodeId}`;
+          const cache = discoverCache.get(key) || { items: [] };
+          // Añadimos SOLO los nuevos (desde "already")
+          const newSlice = (cache.items || []).slice(already);
+          appendChildren(container, newSlice);
+          already = cache.items.length;
+          if (!r.more){
+            wrapBtn.remove();
+          } else {
+            btn.disabled = false;
+            btn.textContent = 'Cargar más…';
+          }
+        }catch(e){
+          btn.textContent = 'Error';
+          console.error(e);
+        }
+      });
     }
 
     async function loadRoot(){
@@ -320,6 +497,15 @@
         const box = document.createElement('div');
         elTree.appendChild(box);
         renderChildren(box, res.children || []);
+        if (res.more){
+          makeLoadMore(box, 'root', 100, (discoverCache.get(`${url}|root`)||{items:[]}).items.length);
+        }
+        // Prefetch limitado (desactivado por defecto)
+        const url2 = elUrl.value.trim();
+        (res.children || []).filter(x => x.hasChildren).forEach(ch => {
+          schedulePrefetch(url2, ch.nodeId);
+        });
+
         elInfo.textContent = `URL: ${url}`;
         toast('Exploración lista', 'ok');
       }catch(e){

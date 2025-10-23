@@ -74,31 +74,34 @@ def _browse_recursive(client: Client, node, depth: int, max_depth: int) -> Dict:
         pass
     return item
 
-def _browse_children_once(client: Client, node_id: Optional[str]) -> List[Dict]:
-    """
-    Devuelve solo los hijos directos del nodo indicado.
-    - node_id=None o "root" → hijos de Objects.
-    - No recursivo.
-    - Incluye: name, nodeId, nodeClass, hasChildren y, si es Variable, un preview de value.
-    """
+def _browse_children_once(client: Client, node_id: Optional[str], include_value: bool = False) -> List[Dict]:
     if not node_id or node_id == "root":
         node = client.get_root_node().get_child(["0:Objects"])
     else:
         node = client.get_node(node_id)
 
     out: List[Dict] = []
-    for ch in node.get_children():
+    try:
+        children = node.get_children()
+    except Exception:
+        children = []
+
+    for ch in children:
         try:
             cls = ch.get_node_class()
             browse = _safe_browse_name(ch)
             nid = ch.nodeid.to_string()
 
-            # Determinar si tiene hijos (best-effort, sin recursión)
+            # hasChildren rápido usando referencias, sin traer toda la lista de hijos
             has_children = False
             try:
-                for _ in ch.get_children():
-                    has_children = True
-                    break
+                fwd = ua.BrowseDirection.Forward
+                refs = (
+                    ch.get_references(ua.ObjectIds.HasComponent, fwd)
+                    or ch.get_references(ua.ObjectIds.Organizes, fwd)
+                    or ch.get_references(ua.ObjectIds.HasProperty, fwd)
+                )
+                has_children = bool(refs)
             except Exception:
                 has_children = False
 
@@ -109,8 +112,10 @@ def _browse_children_once(client: Client, node_id: Optional[str]) -> List[Dict]:
                 "hasChildren": has_children,
             }
 
-            # Preview de valor si es Variable (no crítico si falla)
-            if (cls == ua.NodeClass.Variable) or (isinstance(cls, int) and cls == int(ua.NodeClass.Variable)):
+            # Solo si se solicita (por defecto no) adjuntamos un preview de valor
+            if include_value and (
+                (cls == ua.NodeClass.Variable) or (isinstance(cls, int) and cls == int(ua.NodeClass.Variable))
+            ):
                 try:
                     v = ch.get_value()
                     entry["value"] = _json_safe(v)
@@ -119,9 +124,465 @@ def _browse_children_once(client: Client, node_id: Optional[str]) -> List[Dict]:
 
             out.append(entry)
         except Exception:
-            # No abortar toda la lista por un hijo que falle
             out.append({"error": f"Failed to read child under {node_id or 'Objects'}"})
     return out
+
+def _datatype_is_structure(client: Client, dt_nodeid) -> bool:
+    """Sube por HasSubtype(Inverse) hasta la base; True si la base es Structure (ns=0;i=22)."""
+    from opcua import ua
+    try:
+        nid = dt_nodeid
+        for _ in range(32):
+            s = getattr(nid, 'to_string', lambda: str(nid))()
+            if s in ('ns=0;i=22', 'i=22'):
+                return True
+            node = client.get_node(nid)
+            parents = node.get_references(ua.ObjectIds.HasSubtype, ua.BrowseDirection.Inverse) or []
+            if not parents:
+                return False
+            nid = parents[0].NodeId
+    except Exception:
+        return False
+    return False
+
+def _is_structure_datatype_node(client: Client, var_node) -> bool:
+    """Detecta Structure de forma robusta (ExtensionObject, i=22, supertipo Structure o Fields en definición)."""
+    from opcua import ua
+    try:
+        # 1) Muchos stacks reportan ExtensionObject para Structures
+        try:
+            vt = var_node.get_data_type_as_variant_type()
+            if vt == ua.VariantType.ExtensionObject:
+                return True
+        except Exception:
+            pass
+        # 2) DataType exacto
+        try:
+            dtid = var_node.get_data_type()
+        except Exception:
+            dtid = None
+        if dtid is not None:
+            s = getattr(dtid, 'to_string', lambda: str(dtid))()
+            if s in ('ns=0;i=22', 'i=22'):
+                return True
+            # 3) Subtipos de Structure
+            if _datatype_is_structure(client, dtid):
+                return True
+        # 4) Definition con campos
+        try:
+            dtd = var_node.get_data_type_definition()
+            fields = getattr(dtd, 'Fields', None) or getattr(dtd, 'fields', None)
+            if fields is not None:
+                return True
+        except Exception:
+            pass
+    except Exception:
+        pass
+    return False
+
+
+def _merge_forward_refs(node):
+    """Devuelve referencias forward (HasComponent/Organizes/HasProperty) deduplicadas por NodeId."""
+    from opcua import ua
+    refs = []
+    try:
+        fwd = ua.BrowseDirection.Forward
+        refs += node.get_references(ua.ObjectIds.HasComponent, fwd) or []
+        refs += node.get_references(ua.ObjectIds.Organizes, fwd) or []
+        refs += node.get_references(ua.ObjectIds.HasProperty, fwd) or []
+    except Exception:
+        pass
+    # Dedup por NodeId
+    seen = set()
+    out = []
+    for r in refs:
+        try:
+            key = r.NodeId.to_string()
+        except Exception:
+            key = str(r.NodeId)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(r)
+    return out
+
+
+def _browse_children_page(client: Client, node_id: Optional[str], include_value: bool, offset: int, limit: int) -> dict:
+    virt_path = None
+    base_node = None
+    if node_id and "::/" in node_id:
+        base_id, virt_path = node_id.split("::/", 1)
+        base_node = client.get_node(base_id)
+    else:
+        base_node = client.get_root_node().get_child(["0:Objects"]) if (not node_id or node_id == "root") else client.get_node(node_id)
+    # 🔎 Si el nodo tiene hijos reales indexados (alarms[0], etc.), no generar hijos virtuales del array
+    try:
+        real_children = base_node.get_children()
+        real_child_names = []
+        for ch in real_children:
+            try:
+                nm = ch.get_browse_name().Name
+                real_child_names.append(nm)
+            except Exception:
+                continue
+        if any("[" in n and "]" in n for n in real_child_names):
+            # Ya existen elementos físicos indexados, devolvemos esos sin generar ::/ virtuales
+            children = []
+            for ch in real_children:
+                try:
+                    cls = ch.get_node_class()
+                    browse = ch.get_browse_name().Name
+                    nid = ch.nodeid.to_string()
+                    entry = {
+                        "name": browse,
+                        "nodeId": nid,
+                        "nodeClass": ua.NodeClass(cls).name if isinstance(cls, int) else cls.name,
+                        "hasChildren": False,
+                        "isArray": False,
+                    }
+                    children.append(entry)
+                except Exception:
+                    continue
+            return {"ok": True, "children": children, "total": len(children), "offset": 0, "limit": len(children), "more": False}
+    except Exception:
+        pass
+
+    # --- Rama de rutas virtuales (valor ya leído del padre) ---
+    if virt_path is not None:
+        try:
+            root_val = base_node.get_value()
+        except Exception:
+            root_val = None
+        parts = [p for p in virt_path.split('/') if p]
+        subval = _get_value_by_path(root_val, parts)
+        children = _virtual_children_entries(base_node.nodeid.to_string(), virt_path, subval, [], include_value)
+        total = len(children)
+        if limit is None or limit <= 0: limit = total
+        if offset < 0: offset = 0
+        children = children[offset: offset+limit]
+        return {"ok": True, "children": children, "total": total, "offset": offset, "limit": limit, "more": False}
+
+    node = base_node
+    refs = _merge_forward_refs(node)
+    total = len(refs)
+
+    # Si no hay referencias reales, puede ser Variable con Structure o Array
+    if not refs:
+        try:
+            ncls = node.get_node_class()
+            is_var = (ncls == ua.NodeClass.Variable) or (isinstance(ncls, int) and ncls == int(ua.NodeClass.Variable))
+        except Exception:
+            is_var = False
+
+        # ---- VIRTUAL CHILDREN: Structure ----
+        if is_var and _is_structure_datatype_node(client, node):
+            base = node.nodeid.to_string()
+            try: val = node.get_value()
+            except Exception: val = None
+            fields = _structure_field_names(node)
+            children = _virtual_children_entries(base, "", val, fields, include_value)
+            total = len(children)
+            if limit is None or limit <= 0: limit = total
+            if offset < 0: offset = 0
+            children = children[offset: offset+limit]
+            return {"ok": True, "children": children, "total": total, "offset": offset, "limit": limit, "more": False}
+
+        # ---- VIRTUAL CHILDREN: Array ----
+        is_array = False
+        try:
+            vrank = node.get_value_rank()
+            is_array = (vrank is not None and int(vrank) >= 1)
+        except Exception:
+            is_array = False
+
+        if is_array:
+            base = node.nodeid.to_string()
+
+            # (1) Intentar tamaño barato con ArrayDimensions
+            try:
+                dims = node.get_array_dimensions() or []
+            except Exception:
+                dims = []
+            length = dims[0] if dims else None
+
+            # (2) Si no hay dimensiones, leemos el valor como fallback
+            val = None
+            if length is None:
+                try:
+                    val = node.get_value()
+                except Exception:
+                    val = []
+                length = len(val) if isinstance(val, (list, tuple)) else 0
+
+            # Paginación real
+            if val is None:
+                total = int(length)
+                if limit is None or limit <= 0: limit = total
+                start = max(0, offset); end = min(total, start+limit)
+                children = [{
+                    "name": f"[{i}]",
+                    "nodeId": f"{base}::/{i}",
+                    "nodeClass": "Variable",
+                    "hasChildren": False,
+                    "isArray": True
+                } for i in range(start, end)]
+            else:
+                children = _virtual_children_entries(base, "", val, [], include_value, offset, limit)
+                total = len(val)
+
+            return {"ok": True, "children": children, "total": total, "offset": offset, "limit": limit, "more": False}
+
+    # --- Rama normal con referencias reales ---
+    if limit is None or limit <= 0: limit = total
+    if offset < 0: offset = 0
+    page_refs = refs[offset: offset + limit]
+    more = (offset + limit) < total
+
+    children = []
+    for r in page_refs:
+        try:
+            ch = client.get_node(r.NodeId)
+            cls = ch.get_node_class()
+            browse = _safe_browse_name(ch)
+            nid = ch.nodeid.to_string()
+
+            try:
+                has_children = bool(_merge_forward_refs(ch))
+                if not has_children:
+                    kids = ch.get_children(refs=[ua.ObjectIds.HasComponent, ua.ObjectIds.Organizes, ua.ObjectIds.HasProperty])
+                    has_children = bool(kids)
+            except Exception:
+                has_children = False
+
+            # Variable → ¿Structure? ¿Array?
+            is_struct = False
+            is_array = False
+            try:
+                is_var = (cls == ua.NodeClass.Variable) or (isinstance(cls, int) and cls == int(ua.NodeClass.Variable))
+                if is_var:
+                    is_struct = _is_structure_datatype_node(client, ch)
+                    if is_struct:
+                        has_children = True
+                    try:
+                        vrank = ch.get_value_rank()
+                        is_array = (vrank is not None and int(vrank) >= 1)
+                        if is_array:
+                            has_children = True
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+
+            try:
+                vtype = ch.get_data_type_as_variant_type() if (cls == ua.NodeClass.Variable or (isinstance(cls,int) and cls==int(ua.NodeClass.Variable))) else None
+            except Exception:
+                vtype = None
+            try:
+                vrank = ch.get_value_rank() if (cls == ua.NodeClass.Variable or (isinstance(cls,int) and cls==int(ua.NodeClass.Variable))) else -1
+            except Exception:
+                vrank = -1
+
+            entry = {
+                "name": browse,
+                "nodeId": nid,
+                "nodeClass": ua.NodeClass(cls).name if isinstance(cls, int) else cls.name,
+                "hasChildren": has_children,
+                "dataType": (ua.VariantType(vtype).name if isinstance(vtype, int) else (getattr(vtype,'name',None))) if vtype is not None else None,
+                "valueRank": int(vrank) if vrank is not None else -1,
+                "isStructure": bool(is_struct),
+                "isArray": bool(is_array),
+            }
+
+            children.append(entry)
+        except Exception:
+            children.append({"error": f"Failed to read child under {node_id or 'Objects'}"})
+    # --- Si el nodo solicitado ES una Variable array, añadir también índices virtuales ---
+    try:
+        ncls_self = node.get_node_class()
+        is_var_self = (ncls_self == ua.NodeClass.Variable) or (isinstance(ncls_self, int) and ncls_self == int(ua.NodeClass.Variable))
+    except Exception:
+        is_var_self = False
+
+    if is_var_self:
+        try:
+            vrank_self = node.get_value_rank()
+            is_array_self = (vrank_self is not None and int(vrank_self) >= 1)
+        except Exception:
+            is_array_self = False
+
+        if is_array_self:
+            base = node.nodeid.to_string()
+
+            # (1) Intentar tamaño con ArrayDimensions (barato)
+            try:
+                dims = node.get_array_dimensions() or []
+            except Exception:
+                dims = []
+            length = dims[0] if dims else None
+
+            # (2) Si no hay dimensiones, leer el valor (fallback)
+            val = None
+            if length is None:
+                try:
+                    val = node.get_value()
+                except Exception:
+                    val = []
+                length = len(val) if isinstance(val, (list, tuple)) else 0
+
+            # Añadir entradas virtuales detrás de las propiedades reales
+            if val is None:
+                for i in range(int(length)):
+                    children.append({
+                        "name": f"[{i}]",
+                        "nodeId": f"{base}::/{i}",
+                        "nodeClass": "Variable",
+                        "hasChildren": False,
+                        "isArray": True
+                    })
+            else:
+                children.extend(_virtual_children_entries(base, "", val, [], include_value))
+
+            # Como combinamos listas, recalculamos total y desactivamos 'more' para no paginar raro
+            total = len(children)
+            more = False
+
+    return {"ok": True, "children": children, "total": total, "offset": offset, "limit": limit, "more": more}
+
+# --- Helpers para rutas/niños virtuales (Structure + Array) ---
+
+def _get_value_by_path(root_val, parts):
+    """
+    Navega dentro de un valor (list/tuple/dict/obj) siguiendo 'parts' (p.ej. ['Celula','Status'] o ['42'])
+    y devuelve el subvalor.
+    """
+    v = root_val
+    for p in parts:
+        if v is None:
+            return None
+        # Array: índice numérico
+        if isinstance(v, (list, tuple)):
+            try:
+                i = int(p)
+            except Exception:
+                return None
+            if i < 0 or i >= len(v):
+                return None
+            v = v[i]
+            continue
+        # Dict con clave
+        if isinstance(v, dict):
+            v = v.get(p)
+            continue
+        # Objeto con atributo
+        try:
+            v = getattr(v, p)
+        except Exception:
+            # Si el atributo no existe, intentamos dict-like
+            try:
+                v = v[p]
+            except Exception:
+                return None
+    return v
+
+
+def _structure_field_names(var_node):
+    """
+    Intenta obtener la lista de campos de un DataType 'Structure' a partir de la definición.
+    Si no se logra, devuelve [] para que se usen claves/attrs dinámicos al renderizar.
+    """
+    try:
+        dtd = var_node.get_data_type_definition()
+        fields = getattr(dtd, 'Fields', None) or getattr(dtd, 'fields', None)
+        out = []
+        if fields:
+            for f in fields:
+                name = getattr(f, 'Name', None) or getattr(f, 'name', None)
+                if name:
+                    out.append(name)
+        return out
+    except Exception:
+        return []
+
+
+def _virtual_children_entries(base_nodeid: str, virt_path: str, value, fields, include_value: bool,
+                              offset: int = 0, limit: int = None):
+    def make_child_nid(seg: str) -> str:
+        prefix = f"{virt_path}/" if virt_path else ""
+        return f"{base_nodeid}::/{prefix}{seg}"
+
+    items = []
+
+    # Arrays
+    if isinstance(value, (list, tuple)):
+        total = len(value)
+        if limit is None or limit <= 0: limit = total
+        start = max(0, offset)
+        end = min(total, start + limit)
+        for i in range(start, end):
+            elem = value[i]
+            nid = make_child_nid(str(i))
+            has_kids = isinstance(elem, (list, tuple, dict))
+            entry = {
+                "name": f"[{i}]",
+                "nodeId": nid,
+                "nodeClass": "Variable",
+                "hasChildren": has_kids,
+                "isArray": True,
+            }
+            # ¡OJO!: para listas grandes es caro mandar valores aquí.
+            # Por defecto include_value=False en browse; se leerá al abrir el índice.
+            if include_value and not has_kids:
+                entry["value"] = _json_safe(elem)
+            items.append(entry)
+        return items
+
+
+    # 2) Structures por definición conocida (fields)
+    if fields:
+        for fname in fields:
+            sub = None
+            try:
+                if isinstance(value, dict):
+                    sub = value.get(fname)
+                else:
+                    sub = getattr(value, fname, None)
+            except Exception:
+                sub = None
+            nid = make_child_nid(fname)
+            has_kids = isinstance(sub, (list, tuple, dict))
+            entry = {
+                "name": fname,
+                "nodeId": nid,
+                "nodeClass": "Variable",
+                "hasChildren": has_kids,
+                "isStructure": True,
+            }
+            if include_value and not has_kids:
+                entry["value"] = _json_safe(sub)
+            items.append(entry)
+        return items
+
+    # 3) Structure sin definición: intentamos dict/attrs
+    if isinstance(value, dict):
+        for k, sub in value.items():
+            nid = make_child_nid(str(k))
+            has_kids = isinstance(sub, (list, tuple, dict))
+            entry = {
+                "name": str(k),
+                "nodeId": nid,
+                "nodeClass": "Variable",
+                "hasChildren": has_kids,
+                "isStructure": True,
+            }
+            if include_value and not has_kids:
+                entry["value"] = _json_safe(sub)
+            items.append(entry)
+        return items
+
+    # 4) Fallback: sin hijos virtuales
+    return items
+
+
 
 # --- Helpers JSON-safe ---
 def _json_safe(val, depth=0):
@@ -163,6 +624,140 @@ def _json_safe(val, depth=0):
         return s if len(s) <= 500 else (s[:500] + "…")
     except Exception:
         return "<unserializable>"
+
+# --- Helpers para rutas/niños virtuales (Structure + Array) ---
+
+def _get_value_by_path(root_val, parts):
+    """
+    Navega dentro de un valor (list/tuple/dict/obj) siguiendo 'parts' (p.ej. ['3'] o ['Celula','Status'])
+    y devuelve el subvalor.
+    """
+    v = root_val
+    for p in parts:
+        if v is None:
+            return None
+        # Array: índice numérico
+        if isinstance(v, (list, tuple)):
+            try:
+                i = int(p)
+            except Exception:
+                return None
+            if i < 0 or i >= len(v):
+                return None
+            v = v[i]
+            continue
+        # Dict con clave
+        if isinstance(v, dict):
+            v = v.get(p)
+            continue
+        # Objeto con atributo
+        try:
+            v = getattr(v, p)
+        except Exception:
+            try:
+                v = v[p]
+            except Exception:
+                return None
+    return v
+
+
+def _structure_field_names(var_node):
+    """
+    Intenta obtener la lista de campos de un DataType 'Structure' a partir de la definición.
+    Si no se logra, devuelve [] para que se usen claves/attrs dinámicos al renderizar.
+    """
+    try:
+        dtd = var_node.get_data_type_definition()
+        fields = getattr(dtd, 'Fields', None) or getattr(dtd, 'fields', None)
+        out = []
+        if fields:
+            for f in fields:
+                name = getattr(f, 'Name', None) or getattr(f, 'name', None)
+                if name:
+                    out.append(name)
+        return out
+    except Exception:
+        return []
+
+
+def _virtual_children_entries(base_nodeid: str, virt_path: str, value, fields, include_value: bool,
+                              offset: int = 0, limit: int = None):
+    """
+    Genera entradas 'children' virtuales para arrays y structures.
+    """
+    def make_child_nid(seg: str) -> str:
+        prefix = f"{virt_path}/" if virt_path else ""
+        return f"{base_nodeid}::/{prefix}{seg}"
+
+    items = []
+
+    # 1) Arrays
+    if isinstance(value, (list, tuple)):
+        total = len(value)
+        if limit is None or limit <= 0: limit = total
+        start = max(0, offset)
+        end = min(total, start + limit)
+        for i in range(start, end):
+            elem = value[i]
+            nid = make_child_nid(str(i))
+            has_kids = isinstance(elem, (list, tuple, dict))
+            entry = {
+                "name": f"[{i}]",
+                "nodeId": nid,
+                "nodeClass": "Variable",
+                "hasChildren": has_kids,
+                "isArray": True,
+            }
+            if include_value and not has_kids:
+                entry["value"] = _json_safe(elem)
+            items.append(entry)
+        return items
+
+    # 2) Structure con fields conocidos
+    if fields:
+        for fname in fields:
+            sub = None
+            try:
+                if isinstance(value, dict):
+                    sub = value.get(fname)
+                else:
+                    sub = getattr(value, fname, None)
+            except Exception:
+                sub = None
+            nid = make_child_nid(fname)
+            has_kids = isinstance(sub, (list, tuple, dict))
+            entry = {
+                "name": fname,
+                "nodeId": nid,
+                "nodeClass": "Variable",
+                "hasChildren": has_kids,
+                "isStructure": True,
+            }
+            if include_value and not has_kids:
+                entry["value"] = _json_safe(sub)
+            items.append(entry)
+        return items
+
+    # 3) Structure sin definición: intentar dict
+    if isinstance(value, dict):
+        for k, sub in value.items():
+            nid = make_child_nid(str(k))
+            has_kids = isinstance(sub, (list, tuple, dict))
+            entry = {
+                "name": str(k),
+                "nodeId": nid,
+                "nodeClass": "Variable",
+                "hasChildren": has_kids,
+                "isStructure": True,
+            }
+            if include_value and not has_kids:
+                entry["value"] = _json_safe(sub)
+            items.append(entry)
+        return items
+
+    # 4) Fallback: sin hijos
+    return items
+
 
 # ----------------------------------------
 # Sparkplug converter (EDGE + DEVICES)
@@ -393,15 +988,16 @@ class SparkplugConverter(SubHandler):
             return _browse_recursive(tmp, objects, 0, max_depth)
         finally:
             tmp.disconnect()
-    def browse_children(self, node_id: Optional[str] = None) -> Dict:
+    def browse_children(self, node_id: Optional[str] = None, include_value: bool = False) -> Dict:
         tmp = Client(self.server_url)
         tmp.connect()
         try:
-            return {"ok": True, "children": _browse_children_once(tmp, node_id)}
+            return {"ok": True, "children": _browse_children_once(tmp, node_id, include_value=include_value)}
         except Exception as e:
             return {"ok": False, "error": str(e)}
         finally:
             tmp.disconnect()
+
     # ---------- Subscriptions ----------
     def subscribe_nodes(self, node_ids: List[str]):
         """
@@ -867,6 +1463,10 @@ class ServerManager:
         self.group_id = group_id
         self._converters: Dict[str, SparkplugConverter] = {}
 
+        self._browse_clients: Dict[str, Client] = {}
+        self._browse_locks: Dict[str, threading.Lock] = {}
+        self._browse_semaphores: Dict[str, threading.Semaphore] = {}
+
     def add_server(self, server_url: str) -> bool:
         if server_url in self._converters:
             print(f"[Manager] El servidor {server_url} ya estaba registrado.")
@@ -899,21 +1499,69 @@ class ServerManager:
             return _browse_recursive(tmp, objects, 0, max_depth)
         finally:
             tmp.disconnect()
-    def browse_children(self, server_url: str, node_id: Optional[str] = None) -> Dict:
+
+    def browse_children(self, server_url: str, node_id: Optional[str] = None, include_value: bool = False,
+                        offset: int = 0, limit: int = 100) -> Dict:
         """
-        Lazy loading por nodo:
-        - node_id=None o "root" → hijos de Objects.
-        - Usa cliente temporal para no tocar la sesión del worker.
+        Lazy loading paginado por nodo (reutiliza cliente y limita concurrencia con semáforo).
         """
-        tmp = Client(server_url)
-        tmp.connect()
+        sem = self._browse_semaphores.setdefault(server_url, threading.Semaphore(2))
+        if not sem.acquire(timeout=8):
+            return {"ok": False, "error": "Demasiadas peticiones de browse concurrentes"}
         try:
-            children = _browse_children_once(tmp, node_id)
-            return {"ok": True, "children": children}
+            cli = self._get_browse_client(server_url)
+            return _browse_children_page(cli, node_id, include_value, offset, limit)
         except Exception as e:
+            # Invalida cliente para próxima vez si falla
+            try:
+                c = self._browse_clients.pop(server_url, None)
+                if c:
+                    try: c.disconnect()
+                    except Exception: pass
+            except Exception:
+                pass
             return {"ok": False, "error": str(e)}
         finally:
-            tmp.disconnect()
+            try: sem.release()
+            except Exception: pass
+
+    def _get_browse_client(self, server_url: str) -> Client:
+        """
+        Devuelve un cliente OPC UA conectado y reutilizable para browse (por server_url).
+        Crea uno si no existe o si falló. No afecta a la sesión del worker Sparkplug.
+        """
+        lock = self._browse_locks.setdefault(server_url, threading.Lock())
+        with lock:
+            cli = self._browse_clients.get(server_url)
+            ok = False
+            try:
+                if cli:
+                    # Ping rápido: leer BrowseName de la raíz para comprobar que la sesión sigue viva
+                    _ = cli.get_root_node().get_browse_name()
+                    ok = True
+            except Exception:
+                ok = False
+
+            if not cli or not ok:
+                # recrear cliente
+                try:
+                    if cli:
+                        try:
+                            cli.disconnect()
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
+                cli = Client(server_url)
+                cli.connect()
+                try:
+                    cli.load_type_definitions()
+                except Exception:
+                    pass
+                self._browse_clients[server_url] = cli
+
+            return cli
+
 
     def subscribe_nodes(self, server_url: str, node_ids: List[str]):
         conv = self._converters.get(server_url)
